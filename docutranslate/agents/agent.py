@@ -6,6 +6,7 @@ import codecs
 import hashlib
 import json
 import logging
+import os
 import re  # 新增：用于正则估算
 import time
 from collections import deque
@@ -19,6 +20,17 @@ from urllib.parse import urlparse
 
 import httpx
 
+from docutranslate.agents.checkpoint import (
+    append_checkpoint_record,
+    compute_prompt_hash,
+    compute_task_hash,
+    get_checkpoint_dir,
+    get_checkpoint_path,
+    is_checkpoint_enabled,
+    load_checkpoint,
+    prune_old_checkpoints,
+    remove_checkpoint,
+)
 from docutranslate.agents.provider import ProviderType, get_provider_by_domain
 from docutranslate.agents.provider.token_counting import (
     ProviderTokenUsageParser,
@@ -55,6 +67,7 @@ class _RequestLogTrace:
     first_data_seconds: float | None = None
     response_chunks: int = 0
     response_bytes: int = 0
+    failed: bool = False
 
     @property
     def label(self) -> str:
@@ -822,6 +835,12 @@ class Agent:
             result = _parse_response_json(response)
             return result
 
+    @staticmethod
+    def _mark_trace_failed() -> None:
+        trace = _REQUEST_LOG_TRACE.get()
+        if trace is not None:
+            trace.failed = True
+
     def _estimate_tokens(self, text: str) -> int:
         """保留原有的发送前 TPM 估算方式。"""
         if not text:
@@ -999,6 +1018,7 @@ class Agent:
                 )
             except PartialAgentResultError as e:
                 # 继续获取成功但结果部分不完整，返回已合并的部分结果
+                self._mark_trace_failed()
                 self.logger.warning(f"继续获取完成但结果部分不完整: {e}")
                 if e.partial_result:
                     return e.partial_result
@@ -1006,6 +1026,7 @@ class Agent:
                 return accumulated_result
             except AgentResultError as e:
                 # 继续获取成功但结果完全无效
+                self._mark_trace_failed()
                 self.logger.warning(f"继续获取完成但结果无效: {e}")
                 return accumulated_result
 
@@ -1032,6 +1053,7 @@ class Agent:
                     continue_count=continue_count,
                 )
             # 重试耗尽：退化返回已获取的部分结果，而不是报错
+            self._mark_trace_failed()
             if accumulated_result:
                 self.logger.warning(
                     f"续写请求重试耗尽，返回已获取的部分结果 ({len(accumulated_result)} 字符)"
@@ -1247,6 +1269,7 @@ class Agent:
             if is_hard_error:
                 if retry_count == 0:
                     if self.total_error_counter.add():
+                        self._mark_trace_failed()
                         self.logger.error("错误次数过多，已达到上限，不再重试。")
                         with self.unresolved_error_lock:
                             self.unresolved_error_count += 1
@@ -1260,6 +1283,7 @@ class Agent:
                             )
                         )
                 elif self.total_error_counter.reach_limit():
+                    self._mark_trace_failed()
                     self.logger.error("错误次数过多，已达到上限，不再为该请求重试。")
                     with self.unresolved_error_lock:
                         self.unresolved_error_count += 1
@@ -1293,6 +1317,7 @@ class Agent:
             )
         else:
             if should_retry:
+                self._mark_trace_failed()
                 self.logger.error(f"{self._request_label(retry_count)} 所有尝试均失败")
                 with self.unresolved_error_lock:
                     self.unresolved_error_count += 1
@@ -1323,6 +1348,35 @@ class Agent:
             self.max_concurrent if max_concurrent is None else max_concurrent
         )
         total = len(prompts)
+        checkpoint_enabled = is_checkpoint_enabled() and total > 0
+        checkpoint_file: str | None = None
+        expected_hashes: dict[int, str] = {}
+        cached_results: dict[int, Any] = {}
+        if checkpoint_enabled:
+            out_dir = get_checkpoint_dir()
+            prune_old_checkpoints(out_dir, self.logger)
+            task_hash = compute_task_hash(
+                model_id=self.model_id,
+                system_prompt=system_prompt,
+                force_json=force_json,
+                prompts=prompts,
+            )
+            checkpoint_file = get_checkpoint_path(out_dir, task_hash)
+            expected_hashes = {
+                idx: compute_prompt_hash(p_text)
+                for idx, p_text in enumerate(prompts, start=1)
+            }
+            cached_results = load_checkpoint(
+                checkpoint_file=checkpoint_file,
+                expected_hashes=expected_hashes,
+                logger=self.logger,
+            )
+            if cached_results:
+                self.logger.info(
+                    f"已恢复 {len(cached_results)} 条历史记录，跳过缓存后预计需发送 "
+                    f"{total - len(cached_results)}/{total} 个新请求"
+                )
+
         rpm_info = f", RPM:{self.rate_limiter.rpm}" if self.rate_limiter.rpm else ""
         tpm_info = f", TPM:{self.rate_limiter.tpm}" if self.rate_limiter.tpm else ""
         transport_mode = "non-stream" if self._streaming_disabled else "stream"
@@ -1356,6 +1410,8 @@ class Agent:
 
         count = 0
         semaphore = asyncio.Semaphore(max_concurrent)
+        checkpoint_lock = asyncio.Lock()
+        batch_had_checkpoint_failures = False
         tasks = []
 
         proxies = get_httpx_proxies(asyn=True) if self.system_proxy_enable else None
@@ -1369,7 +1425,13 @@ class Agent:
                 trust_env=False, mounts=proxies, verify=False, limits=limits
         ) as client:
             async def send_with_semaphore(p_text: str, prompt_index: int):
-                nonlocal count
+                nonlocal count, batch_had_checkpoint_failures
+                if checkpoint_enabled and prompt_index in cached_results:
+                    count += 1
+                    if self.progress_callback:
+                        self.progress_callback(count, total)
+                    return cached_results[prompt_index]
+
                 trace = _RequestLogTrace(index=prompt_index, total=total)
                 context_token = _REQUEST_LOG_TRACE.set(trace)
                 monitor_task = asyncio.create_task(self._monitor_slow_request(trace))
@@ -1386,6 +1448,14 @@ class Agent:
                             f"queue_wait={queue_wait:.2f}s"
                         )
 
+                        def wrapped_error_handler(p: str, log: logging.Logger):
+                            trace.failed = True
+                            return (
+                                p
+                                if error_result_handler is None
+                                else error_result_handler(p, log)
+                            )
+
                         # 注意：我们在 semaphore 内部调用 send_async。
                         # 并发槽与 RPM/TPM 等待分别计时，便于判断慢在哪一层。
                         async def perform_send():
@@ -1396,7 +1466,7 @@ class Agent:
                                 force_json=force_json,
                                 pre_send_handler=pre_send_handler,
                                 result_handler=result_handler,
-                                error_result_handler=error_result_handler,
+                                error_result_handler=wrapped_error_handler,
                             )
 
                         if self._streaming_disabled:
@@ -1409,6 +1479,7 @@ class Agent:
                             except TimeoutError:
                                 if not total_timeout.expired():
                                     raise
+                                trace.failed = True
                                 self.logger.error(
                                     f"{trace.label} 非流式分片硬总超时: "
                                     f"limit={self.non_stream_total_timeout_seconds}s，"
@@ -1416,14 +1487,23 @@ class Agent:
                                 )
                                 with self.unresolved_error_lock:
                                     self.unresolved_error_count += 1
-                                result = (
-                                    p_text
-                                    if error_result_handler is None
-                                    else error_result_handler(p_text, self.logger)
-                                )
+                                result = wrapped_error_handler(p_text, self.logger)
                         else:
                             # 流式请求没有墙钟总时限，只由滑动空闲窗口判定。
                             result = await perform_send()
+
+                    if checkpoint_enabled and checkpoint_file is not None:
+                        if trace.failed:
+                            batch_had_checkpoint_failures = True
+                        async with checkpoint_lock:
+                            append_checkpoint_record(
+                                checkpoint_file=checkpoint_file,
+                                prompt_index=prompt_index,
+                                prompt_hash=expected_hashes[prompt_index],
+                                status="failed" if trace.failed else "success",
+                                result=result,
+                                logger=self.logger,
+                            )
 
                     count += 1
                     completed_at = time.monotonic()
@@ -1512,6 +1592,15 @@ class Agent:
                 f"reasoning={token_stats['reasoning_tokens']}, "
                 f"total={token_stats['total_tokens']}"
             )
+
+            if checkpoint_enabled and checkpoint_file is not None:
+                if self.unresolved_error_count == 0 and not batch_had_checkpoint_failures:
+                    remove_checkpoint(checkpoint_file, self.logger)
+                else:
+                    self.logger.warning(
+                        f"存在未完全成功的分片（unresolved_errors={self.unresolved_error_count}），"
+                        f"已保留断点文件 {os.path.basename(checkpoint_file)} 供下次续传。"
+                    )
 
             return results
 
@@ -1606,6 +1695,7 @@ class Agent:
                 )
             except PartialAgentResultError as e:
                 # 继续获取成功但结果部分不完整，返回已合并的部分结果
+                self._mark_trace_failed()
                 self.logger.warning(f"继续获取完成但结果部分不完整: {e}")
                 if e.partial_result:
                     return e.partial_result
@@ -1613,6 +1703,7 @@ class Agent:
                 return accumulated_result
             except AgentResultError as e:
                 # 继续获取成功但结果完全无效
+                self._mark_trace_failed()
                 self.logger.warning(f"继续获取完成但结果无效: {e}")
                 return accumulated_result
 
@@ -1638,6 +1729,7 @@ class Agent:
                     continue_count=continue_count,
                 )
             # 重试耗尽：退化返回已获取的部分结果，而不是报错
+            self._mark_trace_failed()
             if accumulated_result:
                 self.logger.warning(
                     f"续写请求重试耗尽，返回已获取的部分结果 ({len(accumulated_result)} 字符)"

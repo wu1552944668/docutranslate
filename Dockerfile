@@ -1,7 +1,9 @@
 # 阶段1: 构建阶段
 FROM python:3.11-slim AS builder
 
-ENV UV_HTTP_TIMEOUT=300 \
+ARG UV_INDEX_URL=https://pypi.tuna.tsinghua.edu.cn/simple
+ENV UV_INDEX_URL=${UV_INDEX_URL} \
+    UV_HTTP_TIMEOUT=300 \
     UV_COMPILE_BYTECODE=1 \
     UV_LINK_MODE=copy \
     UV_NO_DEV=1
@@ -9,7 +11,7 @@ ENV UV_HTTP_TIMEOUT=300 \
 WORKDIR /app
 
 # 安装 uv
-RUN pip install --no-cache-dir uv==0.6.14
+RUN pip install --no-cache-dir uv==0.6.14 -i ${UV_INDEX_URL}
 
 # 创建虚拟环境并安装依赖
 COPY pyproject.toml uv.lock README.md ./
@@ -22,7 +24,9 @@ FROM python:3.11-slim
 LABEL authors="xunbu"
 
 ENV PATH="/app/.venv/bin:$PATH" \
-    DOCUTRANSLATE_PORT=8010
+    DOCUTRANSLATE_PORT=8010 \
+    DOCUTRANSLATE_OUTPUT_DIR="/app/output" \
+    DOCUTRANSLATE_CHECKPOINT_ENABLE="true"
 
 WORKDIR /app
 
@@ -37,8 +41,9 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 COPY --from=builder /app/.venv /app/.venv
 COPY --from=builder /app/docutranslate /app/docutranslate
 
-# 创建挂载点
-RUN mkdir -p /app/output
+# 创建挂载点（用于持久化断点续传缓存）
+RUN mkdir -p ${DOCUTRANSLATE_OUTPUT_DIR} && chmod 777 ${DOCUTRANSLATE_OUTPUT_DIR}
+VOLUME ${DOCUTRANSLATE_OUTPUT_DIR}
 
 EXPOSE 8010
 
