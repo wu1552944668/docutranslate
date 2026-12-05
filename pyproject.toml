@@ -24,18 +24,15 @@ dependencies = [
     "charset-normalizer>=3.4.4",
     "html2text>=2024.2.26",
     "python-dotenv>=1.2.1",
+    "msoffcrypto-tool>=4.12.0",
 ]
 dynamic = ["version"]
 
 [project.optional-dependencies]
-docling = ["opencv-python>=4.12.0.88", "docling>=2.40.0", "hf-xet>=1.1.10"]
-mcp = ["mcp>=1.6.0", "python-dotenv>=1.0.0"]
+mcp = ["mcp>=2.3.0", "python-dotenv>=1.0.0"]  # 代码按 mcp 2.x 的 MCPServer API 编写（1.x 的 FastMCP 已移除）
 
 [dependency-groups]
 dev = [
-    "opencv-python>=4.12.0.88",
-    "docling>=2.40.0",
-    "hf-xet>=1.1.10",
     "pytest>=9.0.2",
     "pytest-asyncio>=1.3.0",
     "pytest-mock>=3.15.1",
@@ -49,7 +46,6 @@ docutranslate = "docutranslate.cli:main"
 [build-system]
 requires = ["setuptools>=80.9.0"]       # 或者你需要的 setuptools 版本
 build-backend = "setuptools.build_meta"
-backend-path = ["."]
 [tool.setuptools]
 #packages = ["docutranslate"]
 [tool.setuptools.packages.find]
@@ -67,6 +63,9 @@ testpaths = ["tests"]
 python_files = ["test_*.py"]
 python_classes = ["Test*"]
 python_functions = ["test_*"]
+markers = [
+    "integration: 需要真实外部服务（LLM/MinerU）的测试，默认不随单元测试运行",
+]
 addopts = "-v --cov=docutranslate --cov-report=term --cov-report=html:htmlcov"
 env = [
     "DOCUTRANSLATE_BASE_URL=https://api.openai.com/v1",

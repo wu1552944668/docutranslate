@@ -14,6 +14,125 @@ from docutranslate.agents.segments_agent import SegmentsTranslateAgentConfig, Se
 from docutranslate.ir.document import Document
 from docutranslate.translator.ai_translator.base import AiTranslatorConfig, AiTranslator
 
+# 段落边界元素：遇到这些标签时必须闭合当前段落，并原样保留在段落之外。
+# 依据 HTML 规范，<p> 只能包含 phrasing content；以下 flow/block 元素一旦被包进 <p>
+# 就是非法嵌套（阅读器自动闭合后表现为空段落与错位），因此必须作为边界。
+# 注意：
+# - <p> 必须包含在内，否则容器内"裸文本 + 原有段落"混排时会被吞进同一个 <p>；
+# - 行内元素（含 <br/>、<img/>）不在其中，应保留在段落内部，避免换行与行内图片被拆成独立段落。
+#   代价是段落内的 <br/>、<img/> 会随原文进入翻译分片，依赖模型原样保留这些标签
+#   （与段落内既有的 <em>/<a> 等内联标签同一机制）；若需绝对保护图片，可把 'img' 移回本集合。
+_BLOCK_ELEMENTS = frozenset({
+    'p', 'div', 'h1', 'h2', 'h3', 'h4', 'h5', 'h6',
+    'table', 'thead', 'tbody', 'tfoot', 'tr', 'td', 'th', 'caption',
+    'ul', 'ol', 'li', 'dl', 'dt', 'dd', 'blockquote',
+    'figure', 'figcaption', 'pre', 'hr', 'address', 'form', 'fieldset',
+    'header', 'footer', 'section', 'article', 'aside', 'main', 'nav',
+    'video', 'audio', 'canvas', 'svg', 'object', 'iframe',
+})
+
+# 容器型元素：需要递归处理其内部的裸露文本
+_CONTAINER_ELEMENTS = frozenset({
+    'div', 'section', 'td', 'th', 'li', 'blockquote',
+    'article', 'aside', 'header', 'footer', 'main', 'nav',
+})
+
+
+def _wrap_bare_texts_in_element(element: Tag, soup: BeautifulSoup) -> None:
+    """递归处理元素内部的裸露文本，用 <p> 包裹使其可被翻译。
+
+    先递归处理所有子容器元素，再处理当前元素自身的直接子节点。
+    段落边界元素（见 _BLOCK_ELEMENTS）会打断当前段落并原样保留；
+    <br/>、<img/> 等行内元素则保留在段落内部，不改变原有换行与图文排版。
+    """
+    # 1. 先递归处理所有子容器元素
+    for child in list(element.children):
+        if isinstance(child, Tag) and child.name in _CONTAINER_ELEMENTS:
+            _wrap_bare_texts_in_element(child, soup)
+
+    # 2. 检查当前元素的直接子节点中是否有裸露文本或 <br/>
+    has_direct_text = False
+    has_br = False
+    for child in element.contents:
+        if isinstance(child, NavigableString) and child.strip():
+            has_direct_text = True
+            break
+        if isinstance(child, Tag) and child.name == 'br':
+            has_br = True
+            break
+
+    if not has_direct_text and not has_br:
+        return  # 无裸露文本，无需处理
+
+    # 3. 重构当前元素的内容
+    new_contents = []
+    current_paragraph = []
+    leading_elements = []  # 用于存放开头的结构标记（如 span#pagestart）
+    found_first_content = False
+
+    def flush_paragraph() -> None:
+        """把当前累计的行内内容收尾成一个 <p>。
+
+        只包含 <br/> 或空白的内容不生成段落，避免凭空多出空段落。
+        """
+        nonlocal current_paragraph
+        if not current_paragraph:
+            return
+        has_content = any(
+            (isinstance(node, NavigableString) and node.strip())
+            or (isinstance(node, Tag) and node.name != 'br')
+            for node in current_paragraph
+        )
+        if has_content:
+            p_tag = soup.new_tag('p')
+            for node in current_paragraph:
+                p_tag.append(node)
+            new_contents.append(p_tag)
+        else:
+            new_contents.extend(current_paragraph)
+        current_paragraph = []
+
+    for child in list(element.contents):
+        if isinstance(child, NavigableString):
+            if child.strip():
+                found_first_content = True
+                current_paragraph.append(child)
+            else:
+                # 空白文本，根据是否已找到内容决定放哪里
+                if found_first_content:
+                    current_paragraph.append(child)
+                else:
+                    leading_elements.append(child)
+        elif isinstance(child, Tag):
+            if child.name in _BLOCK_ELEMENTS:
+                # 段落边界元素：先闭合当前段落，再原样保留
+                flush_paragraph()
+                new_contents.append(child)
+                found_first_content = True
+            else:
+                # 行内元素（span、a、em、br、img 等）保留在当前段落内部：
+                # <br/> 不再作为段落边界，行内图片也不会被拆出句子
+                if not found_first_content:
+                    # 检查是否是结构标记（如 span#pagestart）
+                    if (child.name == 'span' and child.get('id')) or child.name in ['a', 'link']:
+                        leading_elements.append(child)
+                    else:
+                        found_first_content = True
+                        current_paragraph.append(child)
+                else:
+                    current_paragraph.append(child)
+
+    # 处理最后一个段落
+    flush_paragraph()
+
+    # 替换元素内容
+    if new_contents:
+        element.clear()
+        for elem in leading_elements:
+            element.append(elem)
+        for p in new_contents:
+            element.append(p)
+
 
 @dataclass
 class EpubTranslatorConfig(AiTranslatorConfig):
@@ -61,6 +180,13 @@ class EpubTranslator(AiTranslator):
                 thinking=config.thinking,
                 concurrent=config.concurrent,
                 timeout=config.timeout,
+                connect_timeout=config.connect_timeout,
+                read_timeout=config.read_timeout,
+                write_timeout=config.write_timeout,
+                pool_timeout=config.pool_timeout,
+                streaming=config.streaming,
+                stream_idle_timeout=config.stream_idle_timeout,
+                non_stream_timeout=config.non_stream_timeout,
                 logger=self.logger,
                 glossary_dict=glossary_dict,
                 retry=config.retry,
@@ -132,81 +258,10 @@ class EpubTranslator(AiTranslator):
 
                 soup = soups[file_path]
 
-                # 预处理：检测并处理 body 下的直接文本内容（用 <br/> 换行的情况）
-                # 将直接在 body 下的文本按 <br/> 切分并用 <p> 包裹
+                # 预处理：递归处理所有容器内的裸露文本，用 <p> 包裹
                 body = soup.body
                 if body:
-                    # 检查 body 的直接子节点中是否有 NavigableString 或 <br/>
-                    has_direct_text = False
-                    has_br = False
-                    for child in body.contents:
-                        if isinstance(child, NavigableString) and child.strip():
-                            has_direct_text = True
-                            break
-                        if isinstance(child, Tag) and child.name == 'br':
-                            has_br = True
-                            break
-
-                    if has_direct_text or has_br:
-                        # 需要重构 body 内容
-                        new_body_contents = []
-                        current_paragraph = []
-                        leading_elements = []  # 用于存放开头的结构标记（如 span#pagestart）
-
-                        # 首先收集开头的非文本标记（直到遇到第一个有意义的文本或 br）
-                        found_first_content = False
-
-                        for child in list(body.contents):
-                            # 提取节点需要复制，避免修改原列表时的问题
-                            if isinstance(child, NavigableString):
-                                if child.strip():
-                                    found_first_content = True
-                                    current_paragraph.append(child)
-                                else:
-                                    # 空白文本，根据是否已找到内容决定放哪里
-                                    if found_first_content:
-                                        current_paragraph.append(child)
-                                    else:
-                                        leading_elements.append(child)
-                            elif isinstance(child, Tag):
-                                if child.name == 'br':
-                                    found_first_content = True
-                                    # 遇到 <br/>，结束当前段落
-                                    if current_paragraph:
-                                        p_tag = soup.new_tag('p')
-                                        for node in current_paragraph:
-                                            p_tag.append(node)
-                                        new_body_contents.append(p_tag)
-                                        current_paragraph = []
-                                else:
-                                    # 其他标签
-                                    if not found_first_content:
-                                        # 检查是否是结构标记（如 span#pagestart）
-                                        if (child.name == 'span' and child.get('id')) or child.name in ['a', 'link']:
-                                            leading_elements.append(child)
-                                        else:
-                                            found_first_content = True
-                                            current_paragraph.append(child)
-                                    else:
-                                        current_paragraph.append(child)
-
-                        # 处理最后一个段落
-                        if current_paragraph:
-                            p_tag = soup.new_tag('p')
-                            for node in current_paragraph:
-                                p_tag.append(node)
-                            new_body_contents.append(p_tag)
-
-                        # 只有当确实生成了段落时才替换 body 内容
-                        if new_body_contents:
-                            # 清空 body 并重新填充
-                            body.clear()
-                            # 先添加开头的结构标记
-                            for elem in leading_elements:
-                                body.append(elem)
-                            # 再添加新的段落
-                            for p in new_body_contents:
-                                body.append(p)
+                    _wrap_bare_texts_in_element(body, soup)
 
                 all_potential_tags = soup.find_all(TAGS_TO_TRANSLATE)
                 all_potential_tags_set = set(all_potential_tags)
@@ -260,6 +315,11 @@ class EpubTranslator(AiTranslator):
                 content_nodes = list(new_content_soup.html.contents)
             else:
                 content_nodes = list(new_content_soup.contents)
+
+            # lxml 可能为纯文本补上 <p>；替换段落内容时需剥离同名外壳。
+            if (original_tag.name == 'p' and len(content_nodes) == 1
+                    and isinstance(content_nodes[0], Tag) and content_nodes[0].name == 'p'):
+                content_nodes = list(content_nodes[0].contents)
 
             # 策略 A: 替换模式（Replace）
             if self.insert_mode == "replace":

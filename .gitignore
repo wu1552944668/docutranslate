@@ -5,7 +5,9 @@ build/
 dist/
 wheels/
 *.egg-info
-tests/
+# Tests: keep all test code in version control, ignore only bulky fixtures/caches.
+# (The previous allow-list silently excluded 8 locally-passing test modules, so CI
+# never ran them.)
 tests/resource/
 tests/test_data/
 htmlcov/
@@ -22,3 +24,9 @@ docutranslate/output/
 .idea/
 #claude
 .claude/
+# Vite cache
+.vite
+# Local scratch (test basetemp, ad-hoc probes)
+.cache/
+# Environment variables
+.env

@@ -211,7 +211,7 @@ result = client.translate(
     "path/to/your/document.pdf",
     convert_engine="mineru_deploy",
     mineru_deploy_base_url="http://127.0.0.1:8000",  # Your local MinerU address
-    mineru_deploy_backend="hybrid-auto-engine",  # Backend type
+    mineru_deploy_backend="hybrid-engine",  # Backend type
 )
 result.save(fmt="markdown")
 
@@ -254,6 +254,7 @@ print(f"Exported content length: {len(base64_content)}")
 | **skip_translate** | `bool` | `False` | Skip translation, only parse document |
 | **output_dir** | `str` | `"./output"` | Default output directory for `save()` |
 | **chunk_size** | `int` | 3000 | Text chunk size for LLM processing |
+| **mineru_deploy_api_key** | `str` | - | Optional key for the self-hosted MinerU parsing service. Empty values use `DOCUTRANSLATE_MINERU_DEPLOY_API_KEY`; configured environment values take precedence when `DOCUTRANSLATE_ENV_FORCE_OVERRIDE=true`. |
 | **temperature** | `float` | 0.3 | LLM temperature parameter |
 | **timeout** | `int` | 60 | Request timeout in seconds |
 | **retry** | `int` | 3 | Number of retry attempts on failure |
@@ -262,7 +263,7 @@ print(f"Exported content length: {len(base64_content)}")
 | **rpm** | `int` | - | Requests per minute limit |
 | **tpm** | `int` | - | Tokens per minute limit |
 | **extra_body** | `str` | - | Additional request body parameters in JSON string format, will be merged into API request |
-| **thinking** | `str` | `"auto"` | Thinking mode: `"auto"`, `"none"`, `"block"` |
+| **thinking** | `str` | `"disable"` | Thinking mode: `"default"` (provider default), `"enable"`, `"disable"` |
 | **custom_prompt** | `str` | - | Custom prompt for translation |
 | **system_proxy_enable** | `bool` | `False` | Enable system proxy |
 | **insert_mode** | `str` | `"replace"` | Docx/Xlsx/Txt insertion mode: `"replace"`, `"append"`, `"prepend"` |
@@ -271,9 +272,10 @@ print(f"Exported content length: {len(base64_content)}")
 | **translate_regions** | `list` | - | Excel translation regions (e.g., `"Sheet1!A1:B10"`) |
 | **model_version** | `str` | `"vlm"` | MinerU model version: `"pipeline"`, `"vlm"` |
 | **formula_ocr** | `bool` | `True` | Enable formula OCR for PDF parsing |
-| **code_ocr** | `bool` | `True` | Enable code OCR for PDF parsing |
-| **mineru_deploy_backend** | `str` | `"hybrid-auto-engine"` | MinerU local backend: `"pipeline"`, `"vlm-auto-engine"`, `"vlm-http-client"`, `"hybrid-auto-engine"`, `"hybrid-http-client"` |
+| **mineru_deploy_backend** | `str` | `"hybrid-engine"` | MinerU local backend: `"pipeline"`, `"vlm-engine"`, `"vlm-http-client"`, `"hybrid-engine"`, `"hybrid-http-client"` |
+| **mineru_deploy_effort** | `str` | `"medium"` | Hybrid parsing effort: `"medium"`, `"high"` |
 | **mineru_deploy_formula_enable** | `bool` | `True` | Enable formula recognition for local MinerU |
+| **mineru_deploy_image_analysis** | `bool` | `True` | Enable image/chart analysis for local MinerU |
 | **mineru_deploy_start_page_id** | `int` | 0 | Start page ID for local MinerU parsing |
 | **mineru_deploy_end_page_id** | `int` | 99999 | End page ID for local MinerU parsing |
 | **mineru_deploy_lang_list** | `list` | - | Language list for local MinerU parsing |
@@ -549,3 +551,5 @@ Welcome to support the author. Please specify the reason for the donation in the
 <p align="center">
   <img src="./images/赞赏码.jpg" alt="Donation Code" style="width: 250px;">
 </p>
+
+MinerU Cloud and self-hosted 2.x/3.x/4.x compatibility notes (Chinese): [MinerU compatibility](docs/mineru-compatibility.md).

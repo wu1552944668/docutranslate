@@ -8,6 +8,15 @@ datas = [
     *collect_data_files('pygments'),
 ]
 
+# MCP 是可选依赖，但打包产物必须真的带上它：缺了不会报错，只会静默失去 MCP 能力。
+# 因此构建期就要求可导入，并显式收集全部子模块（MCPServer 的部分实现是动态加载的）。
+try:
+    from mcp.server.mcpserver import MCPServer  # noqa: F401
+except ImportError as exc:
+    raise SystemExit(
+        "构建缺少可用的 MCP 依赖：请先 `uv sync --extra mcp`（需要 mcp>=2.3.0，见 pyproject）"
+    ) from exc
+
 hiddenimports = [
     'markdown.extensions.tables',
     'pymdownx.arithmatex',
@@ -15,6 +24,7 @@ hiddenimports = [
     'pymdownx.highlight',
     'pygments',
     *collect_submodules('charset_normalizer'),
+    *collect_submodules('mcp'),
 ]
 
 a = Analysis(
@@ -27,7 +37,9 @@ a = Analysis(
     hooksconfig={},
     runtime_hooks=[],
     # 保持原有的排除项
-    excludes=["docling", "docutranslate.converter.x2md.converter_docling"],
+    excludes=[],
+    # Both libraries open ../templates from these directories, which must exist on macOS.
+    module_collection_mode={'docx.parts.hdrftr': 'py', 'pptx.oxml.slide': 'py'},
     noarchive=False,
     target_arch='x86_64',
     optimize=0,
@@ -45,7 +57,7 @@ exe = EXE(
     debug=False,
     bootloader_ignore_signals=False,
     strip=False,
-    upx=True,
+    upx=False,
     runtime_tmpdir=None,
     console=True,
     disable_windowed_traceback=False,

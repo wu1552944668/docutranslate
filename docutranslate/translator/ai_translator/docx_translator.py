@@ -5,7 +5,7 @@ from collections import defaultdict
 from copy import deepcopy
 from dataclasses import dataclass
 from io import BytesIO
-from typing import Self, Literal, List, Dict, Any, Tuple
+from typing import Self, Literal, List, Dict, Any, Tuple, Optional
 
 import docx
 from docx.document import Document as DocumentObject
@@ -33,6 +33,7 @@ SIGNIFICANT_STYLES = frozenset([
     qn('w:bdr'),  # 边框
     qn('w:effectLst'),  # 文本效果 (如发光、阴影)
     qn('w:em'),  # 强调标记 (着重号)
+    qn('w:vertAlign'),  # 上标/下标
 ])
 
 
@@ -74,6 +75,7 @@ def is_instr_text_run(run: Run) -> bool:
 class DocxTranslatorConfig(AiTranslatorConfig):
     insert_mode: Literal["replace", "append", "prepend"] = "replace"
     separator: str = "\n"
+    office_password: Optional[str] = None
 
 
 # ---------------- 主类 ----------------
@@ -85,10 +87,10 @@ class DocxTranslator(AiTranslator):
     IGNORED_TAGS = {
         qn('w:proofErr'), qn('w:lastRenderedPageBreak'), qn('w:bookmarkStart'),
         qn('w:bookmarkEnd'), qn('w:commentRangeStart'), qn('w:commentRangeEnd'),
-        qn('w:del'), qn('w:ins'), qn('w:moveFrom'), qn('w:moveTo'),
+        qn('w:del'), qn('w:moveFrom'), qn('w:moveTo'),
     }
     RECURSIVE_CONTAINER_TAGS = {
-        qn('w:smartTag'), qn('w:sdtContent'), qn('w:hyperlink'),
+        qn('w:smartTag'), qn('w:sdtContent'), qn('w:hyperlink'), qn('w:ins'),
     }
 
     def __init__(self, config: DocxTranslatorConfig):
@@ -114,6 +116,10 @@ class DocxTranslator(AiTranslator):
                 api_key=config.api_key, model_id=config.model_id, temperature=config.temperature,
                 top_p=config.top_p,
                 thinking=config.thinking, concurrent=config.concurrent, timeout=config.timeout,
+                connect_timeout=config.connect_timeout, read_timeout=config.read_timeout,
+                write_timeout=config.write_timeout, pool_timeout=config.pool_timeout,
+                streaming=config.streaming, stream_idle_timeout=config.stream_idle_timeout,
+                non_stream_timeout=config.non_stream_timeout,
                 logger=self.logger, glossary_dict=glossary_dict, retry=config.retry,
                 system_proxy_enable=config.system_proxy_enable, force_json=config.force_json,
                 rpm=config.rpm,
@@ -125,6 +131,29 @@ class DocxTranslator(AiTranslator):
             self.translate_agent = SegmentsTranslateAgent(agent_config)
         self.insert_mode = config.insert_mode
         self.separator = config.separator
+        self.office_password = config.office_password
+
+    def _decrypt_if_needed(self, content: bytes) -> bytes:
+        """如果文件加密则解密，否则返回原内容"""
+        import msoffcrypto
+        import msoffcrypto.exceptions
+        from io import BytesIO
+
+        file_stream = BytesIO(content)
+        try:
+            office_file = msoffcrypto.OfficeFile(file_stream)
+            if office_file.is_encrypted():
+                if not self.office_password:
+                    raise ValueError("此DOCX文件已加密，但未提供密码。")
+                decrypted = BytesIO()
+                office_file.load_key(password=self.office_password)
+                office_file.decrypt(decrypted)
+                return decrypted.getvalue()
+            return content
+        except msoffcrypto.exceptions.FileFormatError:
+            return content
+        finally:
+            file_stream.close()
 
     def _get_significant_styles(self, run: Run) -> frozenset:
         """从一个 Run 中提取“显著”格式标签的集合。"""
@@ -133,7 +162,16 @@ class DocxTranslator(AiTranslator):
         rPr = run.element.rPr
         if rPr is None:
             return frozenset()
-        return frozenset(child.tag for child in rPr if child.tag in SIGNIFICANT_STYLES)
+        styles = set()
+        for child in rPr:
+            if child.tag in SIGNIFICANT_STYLES:
+                # 对于 vertAlign，必须同时考虑其值（上标/下标/基线），避免误合并
+                if child.tag == qn('w:vertAlign'):
+                    val = child.get(qn('w:val'))
+                    styles.add( (child.tag, val) )
+                else:
+                    styles.add(child.tag)
+        return frozenset(styles)
 
     def _have_same_significant_styles(self, run1: Run, run2: Run) -> bool:
         """检查两个 Run 是否具有相同的“显著”格式集合。"""
@@ -188,9 +226,9 @@ class DocxTranslator(AiTranslator):
                     if text_boxes:
                         flush_segment()  # 包含文本的形状是一个边界，刷新前面的文本
                         for txbx_content in text_boxes:
-                            for p_element in txbx_content.findall(qn('w:p')):
-                                shape_para = Paragraph(p_element, parent_paragraph)
-                                self._process_paragraph(shape_para, elements, texts, top_level_para=top_level_para)
+                            container = parent_paragraph._parent if parent_paragraph._parent is not None else parent_paragraph
+                            self._process_body_elements(txbx_content, container, elements, texts,
+                                                        top_level_para=top_level_para)
                         continue
 
                 # 增加对 instrText 的检查，防止提取出 TOC 指令作为原文
@@ -230,11 +268,13 @@ class DocxTranslator(AiTranslator):
                 texts.append(full_text)
             current_runs.clear()
 
-    def _process_body_elements(self, parent_element, container, elements: List[Dict[str, Any]], texts: List[str]):
+    def _process_body_elements(self, parent_element, container, elements: List[Dict[str, Any]], texts: List[str],
+                               top_level_para: Paragraph = None):
         """ 遍历一个容器内的所有顶级元素（段落、表格、内容控件等） """
         for child_element in parent_element:
             if child_element.tag.endswith('p'):
-                self._process_paragraph(Paragraph(child_element, container), elements, texts)
+                self._process_paragraph(Paragraph(child_element, container), elements, texts,
+                                        top_level_para=top_level_para)
             elif child_element.tag.endswith('tbl'):
                 table = Table(child_element, container)
                 for row in table.rows:
@@ -243,7 +283,8 @@ class DocxTranslator(AiTranslator):
             elif child_element.tag.endswith('sdt'):
                 sdt_content = child_element.find(qn('w:sdtContent'))
                 if sdt_content is not None:
-                    self._process_body_elements(sdt_content, container, elements, texts)
+                    self._process_body_elements(sdt_content, container, elements, texts,
+                                                top_level_para=top_level_para)
 
     def _traverse_container(self, container: Any, elements: List[Dict[str, Any]], texts: List[str]):
         if container is None:
@@ -265,7 +306,8 @@ class DocxTranslator(AiTranslator):
             self._process_body_elements(parent_element, container, elements, texts)
 
     def _pre_translate(self, document: Document) -> Tuple[DocumentObject, List[Dict[str, Any]], List[str]]:
-        doc = docx.Document(BytesIO(document.content))
+        content = self._decrypt_if_needed(document.content)
+        doc = docx.Document(BytesIO(content))
         elements, texts = [], []
 
         self._traverse_container(doc, elements, texts)

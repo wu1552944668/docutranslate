@@ -39,7 +39,7 @@ SAFE_ATTRIBUTES: Dict[str, List[str]] = {
 @dataclass
 class HtmlTranslatorConfig(AiTranslatorConfig):
     insert_mode: Literal["replace", "append", "prepend"] = "replace"
-    separator: str = "\n"
+    separator: str = " "
 
 
 class HtmlTranslator(AiTranslator):
@@ -79,6 +79,13 @@ class HtmlTranslator(AiTranslator):
                 thinking=config.thinking,
                 concurrent=config.concurrent,
                 timeout=config.timeout,
+                connect_timeout=config.connect_timeout,
+                read_timeout=config.read_timeout,
+                write_timeout=config.write_timeout,
+                pool_timeout=config.pool_timeout,
+                streaming=config.streaming,
+                stream_idle_timeout=config.stream_idle_timeout,
+                non_stream_timeout=config.non_stream_timeout,
                 logger=self.logger,
                 glossary_dict=glossary_dict,
                 retry=config.retry,

@@ -51,6 +51,13 @@ class AssTranslator(AiTranslator):
                 thinking=config.thinking,
                 concurrent=config.concurrent,
                 timeout=config.timeout,
+                connect_timeout=config.connect_timeout,
+                read_timeout=config.read_timeout,
+                write_timeout=config.write_timeout,
+                pool_timeout=config.pool_timeout,
+                streaming=config.streaming,
+                stream_idle_timeout=config.stream_idle_timeout,
+                non_stream_timeout=config.non_stream_timeout,
                 logger=self.logger,
                 glossary_dict=glossary_dict,
                 retry=config.retry,
@@ -132,7 +139,7 @@ class AssTranslator(AiTranslator):
         subs, lines_to_translate, original_texts = self._pre_translate(document)
 
         if subs is None or not lines_to_translate:
-            print("\n未找到需要翻译的字幕行。")
+            self.logger.info("未找到需要翻译的字幕行")
             return self
 
         if self.glossary_agent:
@@ -159,7 +166,7 @@ class AssTranslator(AiTranslator):
         subs, lines_to_translate, original_texts = await asyncio.to_thread(self._pre_translate, document)
 
         if subs is None or not lines_to_translate:
-            print("\n未找到需要翻译的字幕行。")
+            self.logger.info("未找到需要翻译的字幕行")
             return self
 
         if self.glossary_agent:

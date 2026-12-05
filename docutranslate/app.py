@@ -1,8 +1,6 @@
 # SPDX-FileCopyrightText: 2025 QinHan
 # SPDX-License-Identifier: MPL-2.0
 # docutranslate.app.py
-from docutranslate.core.globals import current_task_id
-
 import asyncio
 import base64
 import binascii
@@ -50,8 +48,9 @@ from pydantic import (
 
 from docutranslate import __version__
 from docutranslate.core.schemas import TranslatePayload
+from docutranslate.core.params import EMPTY_TEXT_OVERRIDE_FIELDS, INHERIT
+from docutranslate.core.task_status import task_status, task_statistics, default_statistics
 from docutranslate.exporter.md.types import ConvertEngineType
-from docutranslate.global_values.conditional_import import DOCLING_EXIST
 from docutranslate.logger import global_logger
 # Shared server layer imports
 from docutranslate.server import (
@@ -59,6 +58,7 @@ from docutranslate.server import (
     get_translation_service,
     MEDIA_TYPES,
 )
+from docutranslate.config import PORT, MAX_UPLOAD_MB
 from docutranslate.translator import default_params
 from docutranslate.utils.resource_utils import resource_path
 from docutranslate.utils.utils import mask_secrets
@@ -73,6 +73,51 @@ except ImportError:
 
 # --- Shared Translation Service ---
 translation_service: TranslationService = get_translation_service()
+
+_MAX_UPLOAD_BYTES = int(MAX_UPLOAD_MB * 1024 * 1024) if MAX_UPLOAD_MB and MAX_UPLOAD_MB > 0 else 0
+
+
+def _enforce_upload_limit(size_bytes: int, what: str = "文件") -> None:
+    """单进程内存受限，超过上限直接返回 413 而不是把进程拖到 OOM。"""
+    if _MAX_UPLOAD_BYTES and size_bytes > _MAX_UPLOAD_BYTES:
+        raise HTTPException(
+            status_code=413,
+            detail=(
+                f"{what}过大: {size_bytes / 1024 / 1024:.1f}MB 超过上限 "
+                f"{MAX_UPLOAD_MB:.0f}MB（可通过 DOCUTRANSLATE_MAX_UPLOAD_MB 调整）。"
+            ),
+        )
+
+
+class MaxBodySizeMiddleware:
+    """按 Content-Length 拒绝超大请求体（chunked 请求由各端点读取后再判断）。"""
+
+    def __init__(self, app, max_bytes: int = 0):
+        self.app = app
+        self.max_bytes = max_bytes
+
+    async def __call__(self, scope, receive, send):
+        if scope.get("type") == "http" and self.max_bytes > 0:
+            for name, value in scope.get("headers") or []:
+                if name == b"content-length":
+                    try:
+                        length = int(value)
+                    except (TypeError, ValueError):
+                        break
+                    if length > self.max_bytes:
+                        response = JSONResponse(
+                            status_code=413,
+                            content={
+                                "detail": (
+                                    f"请求体过大: {length / 1024 / 1024:.1f}MB 超过上限 "
+                                    f"{MAX_UPLOAD_MB:.0f}MB（可通过 DOCUTRANSLATE_MAX_UPLOAD_MB 调整）。"
+                                )
+                            },
+                        )
+                        await response(scope, receive, send)
+                        return
+                    break
+        await self.app(scope, receive, send)
 
 # --- FastAPI application and router setup ---
 tags_metadata = [
@@ -104,25 +149,32 @@ async def lifespan(app: FastAPI):
 
     global_logger.propagate = False
     global_logger.setLevel(logging.INFO)
-    print("应用启动完成，多任务状态已初始化。")
+    global_logger.info("应用启动完成，多任务状态已初始化")
     if hasattr(app.state, "port_to_use"):
         if getattr(app.state, "with_mcp", False) and MCP_AVAILABLE:
-            print(f"MCP SSE endpoint available at: http://127.0.0.1:{app.state.port_to_use}/mcp/sse")
-        print(f"服务接口文档: http://127.0.0.1:{app.state.port_to_use}/docs")
-        print(f"请用浏览器访问 http://127.0.0.1:{app.state.port_to_use}\n")
+            global_logger.info(
+                "MCP SSE endpoint: http://127.0.0.1:%s/mcp/sse",
+                app.state.port_to_use,
+            )
+        global_logger.info(
+            "服务接口文档: http://127.0.0.1:%s/docs", app.state.port_to_use
+        )
+        global_logger.info(
+            "WebUI: http://127.0.0.1:%s", app.state.port_to_use
+        )
 
 
     yield  # Application running...
 
     # --- Shutdown phase ---
-    print("正在关闭应用，开始清理资源...")
+    global_logger.info("正在关闭应用，开始清理资源")
 
     # Cleanup all tasks via translation service
     await translation_service.cleanup_all()
 
     # Close HTTP client
     await httpx_client.aclose()
-    print("应用关闭，资源已彻底释放。")
+    global_logger.info("应用关闭，资源已彻底释放")
 
 
 app = FastAPI(
@@ -150,8 +202,60 @@ DocuTranslate 后端服务 API，提供文档翻译、状态查询、结果下�
     version=__version__,
 )
 service_router = APIRouter(prefix="/service", tags=["Service API"])
+if _MAX_UPLOAD_BYTES:
+    app.add_middleware(MaxBodySizeMiddleware, max_bytes=_MAX_UPLOAD_BYTES)
+# 前端静态资源的 Content-Type 由这里显式决定，不经过 mimetypes。
+#
+# Starlette 的 FileResponse 在未指定 media_type 时执行
+# `guess_type(filename)[0] or "text/plain"`，而 Windows 上 mimetypes 会读取注册表
+# `HKEY_CLASSES_ROOT\<ext>\Content Type` 并覆盖 Python 内置表。把 .js 注册成
+# text/plain 的机器上（部分编辑器/工具会这么注册），模块脚本会以 text/plain 发出，
+# 浏览器按 HTML 规范拒绝执行 `type="module"` 脚本 —— 表现就是 UI 白屏，控制台报
+# "Expected a JavaScript module script but the server responded with a MIME type of
+# text/plain"。.mjs 与 .woff2 在内置表里本就缺失，健康机器上同样是 text/plain。
+_STATIC_MEDIA_TYPES = {
+    ".js": "text/javascript",
+    ".mjs": "text/javascript",
+    ".css": "text/css",
+    ".html": "text/html",
+    ".htm": "text/html",
+    ".json": "application/json",
+    ".map": "application/json",
+    ".txt": "text/plain",
+    ".csv": "text/csv",
+    ".xml": "application/xml",
+    ".svg": "image/svg+xml",
+    ".png": "image/png",
+    ".jpg": "image/jpeg",
+    ".jpeg": "image/jpeg",
+    ".gif": "image/gif",
+    ".webp": "image/webp",
+    ".avif": "image/avif",
+    ".ico": "image/x-icon",
+    ".woff": "font/woff",
+    ".woff2": "font/woff2",
+    ".ttf": "font/ttf",
+    ".otf": "font/otf",
+    ".eot": "application/vnd.ms-fontobject",
+    ".wasm": "application/wasm",
+    ".pdf": "application/pdf",
+    ".webmanifest": "application/manifest+json",
+}
+
+
+class _WebStaticFiles(StaticFiles):
+    """/static 的静态文件按扩展名强制正确的 Content-Type（见上）。"""
+
+    async def get_response(self, path, scope):
+        response = await super().get_response(path, scope)
+        media_type = _STATIC_MEDIA_TYPES.get(Path(path).suffix.lower())
+        if media_type and response.status_code == 200:
+            response.headers["content-type"] = media_type
+        return response
+
+
 STATIC_DIR = resource_path("static")
-app.mount("/static", StaticFiles(directory=STATIC_DIR), name="static")
+app.mount("/static", _WebStaticFiles(directory=STATIC_DIR), name="static")
 
 
 # ===================================================================
@@ -180,15 +284,13 @@ def setup_mcp_integration(
         return None
 
     if not MCP_AVAILABLE:
-        print("\n" + "=" * 60)
-        print("WARNING: MCP dependencies not installed.")
-        print("To use --with-mcp, please install MCP dependencies:")
-        print("  pip install docutranslate[mcp]")
-        print("=" * 60 + "\n")
+        global_logger.warning(
+            "MCP 依赖未安装；如需 --with-mcp，请安装 docutranslate[mcp]"
+        )
         return None
 
     try:
-        print("Setting up MCP integration...")
+        global_logger.info("正在初始化 MCP 集成")
 
         # Mount MCP at /mcp path - pass the shared translation service
         # and the actual host/port that the web server is running on
@@ -203,9 +305,7 @@ def setup_mcp_integration(
 
         return translation_service
     except Exception as e:
-        print(f"Failed to setup MCP integration: {e}")
-        import traceback
-        traceback.print_exc()
+        global_logger.exception("MCP 集成初始化失败: %s", e)
         return None
 
 
@@ -317,10 +417,12 @@ async def service_translate(
         )
 ):
     task_id = uuid.uuid4().hex[:8]
-    current_task_id.set(task_id)
-    
+
     try:
-        file_contents = base64.b64decode(request.file_content)
+        # Accept line-wrapped Base64, but reject other ignored characters.
+        _enforce_upload_limit(len(request.file_content) * 3 // 4, "文件内容")
+        file_contents = base64.b64decode("".join(request.file_content.split()), validate=True)
+        _enforce_upload_limit(len(file_contents), "文件内容")
     except (binascii.Error, TypeError) as e:
         raise HTTPException(status_code=400, detail=f"无效的Base64文件内容: {mask_secrets(str(e))}")
 
@@ -381,10 +483,13 @@ async def service_translate_file(
         ),
 ):
     task_id = uuid.uuid4().hex[:8]
-    current_task_id.set(task_id)
-    
+
     try:
+        _enforce_upload_limit(getattr(file, "size", None) or 0)
         file_contents = await file.read()
+        _enforce_upload_limit(len(file_contents))
+    except HTTPException:
+        raise
     except Exception as e:
         raise HTTPException(status_code=500, detail=f"读取上传文件失败: {mask_secrets(str(e))}")
 
@@ -472,6 +577,29 @@ async def service_release_task(
                                 "task_end_time": 0,
                                 "downloads": {},
                                 "attachment": {},
+                                "statistics": {
+                                    "glossary": None,
+                                    "translation": {
+                                        "input_tokens": 1500,
+                                        "cached_tokens": 0,
+                                        "output_tokens": 2000,
+                                        "reasoning_tokens": 500,
+                                        "total_tokens": 3500,
+                                        "request_count": 3,
+                                        "unresolved_errors": 0,
+                                        "unresolved_error_rate": 0.0
+                                    },
+                                    "total": {
+                                        "input_tokens": 1500,
+                                        "cached_tokens": 0,
+                                        "output_tokens": 2000,
+                                        "reasoning_tokens": 500,
+                                        "total_tokens": 3500,
+                                        "request_count": 3,
+                                        "unresolved_errors": 0,
+                                        "unresolved_error_rate": 0.0
+                                    }
+                                },
                             },
                         },
                         "completed": {
@@ -492,6 +620,38 @@ async def service_release_task(
                                     "markdown": "/service/download/b2865b93/markdown",
                                 },
                                 "attachment": {},
+                                "statistics": {
+                                    "glossary": {
+                                        "input_tokens": 100,
+                                        "cached_tokens": 0,
+                                        "output_tokens": 50,
+                                        "reasoning_tokens": 0,
+                                        "total_tokens": 150,
+                                        "request_count": 1,
+                                        "unresolved_errors": 0,
+                                        "unresolved_error_rate": 0.0
+                                    },
+                                    "translation": {
+                                        "input_tokens": 5000,
+                                        "cached_tokens": 200,
+                                        "output_tokens": 6000,
+                                        "reasoning_tokens": 1500,
+                                        "total_tokens": 11100,
+                                        "request_count": 10,
+                                        "unresolved_errors": 0,
+                                        "unresolved_error_rate": 0.0
+                                    },
+                                    "total": {
+                                        "input_tokens": 5100,
+                                        "cached_tokens": 200,
+                                        "output_tokens": 6050,
+                                        "reasoning_tokens": 1500,
+                                        "total_tokens": 11250,
+                                        "request_count": 11,
+                                        "unresolved_errors": 0,
+                                        "unresolved_error_rate": 0.0
+                                    }
+                                },
                             },
                         },
                     }
@@ -520,12 +680,16 @@ async def service_get_status(
         for identifier in task_state["attachment_files"].keys():
             attachments[identifier] = f"/service/attachment/{task_id}/{identifier}"
 
+    statistics = task_statistics(task_state)
+
     return JSONResponse(
         content={
             "task_id": task_id,
             "is_processing": task_state["is_processing"],
+            "status": task_status(task_state),
             "status_message": task_state["status_message"],
             "error_flag": task_state["error_flag"],
+            "cancelled": task_state.get("cancelled", False),
             "download_ready": task_state["download_ready"],
             "progress_percent": task_state.get("progress_percent", 0),
             "original_filename_stem": task_state["original_filename_stem"],
@@ -534,8 +698,13 @@ async def service_get_status(
             "task_end_time": task_state["task_end_time"],
             "downloads": downloads,
             "attachment": attachments,
+            "statistics": statistics,
         }
     )
+
+
+def _get_default_statistics() -> dict:
+    return default_statistics()
 
 
 @service_router.get(
@@ -698,9 +867,13 @@ async def service_content(
     filename = file_info["filename"]
 
     try:
-        with open(file_path, "rb") as f:
-            content_bytes = f.read()
-        final_content = base64.b64encode(content_bytes).decode("utf-8")
+        # 读取 + base64 都在事件循环里做会阻塞所有并发请求（状态轮询、日志、
+        # 其他任务的导出），大文件下前端会像卡死一样。
+        def _read_and_encode(path: str) -> str:
+            with open(path, "rb") as f:
+                return base64.b64encode(f.read()).decode("utf-8")
+
+        final_content = await asyncio.to_thread(_read_and_encode, file_path)
         return JSONResponse(
             content={
                 "file_type": file_type,
@@ -717,17 +890,23 @@ async def service_content(
 # ===================================================================
 
 
+@service_router.get("/capabilities", summary="查询工作流输入和输出能力", tags=["Application"])
+def service_capabilities():
+    from docutranslate.core.file_types import formats_info
+    return formats_info()
+
+
 @service_router.get(
     "/engin-list",
     summary="获取可用的转换引擎",
-    description="返回当前服务支持的文档转换引擎列表，包括 MinerU Cloud、MinerU Local 和 Docling（如果已安装）。",
+    description="返回当前服务支持的文档转换引擎列表，包括 MinerU Cloud、MinerU Local。",
     tags=["Application"],
     responses={
         200: {
             "description": "成功返回可用的转换引擎列表。",
             "content": {
                 "application/json": {
-                    "example": ["mineru", "mineru_deploy", "docling"]
+                    "example": ["mineru", "mineru_deploy"]
                 }
             }
         }
@@ -735,8 +914,6 @@ async def service_content(
 )
 async def service_get_engin_list():
     engin_list = ["mineru", "mineru_deploy"]
-    if DOCLING_EXIST:
-        engin_list.append("docling")
     return JSONResponse(content=engin_list)
 
 
@@ -835,7 +1012,17 @@ async def service_flat_translate(
         chunk_size: int = Form(default_params["chunk_size"], description="文本分块大小"),
         temperature: float = Form(default_params["temperature"], description="温度 (0-1)"),
         top_p: float = Form(default_params["top_p"], description="核采样 (0-1)"),
-        timeout: int = Form(default_params["timeout"], description="单次请求超时时间(秒)"),
+        timeout: int = Form(default_params["timeout"], description="单个翻译分片总超时时间（包含全部重试，秒）"),
+        connect_timeout: Optional[float] = Form(None),
+        read_timeout: Optional[float] = Form(None),
+        write_timeout: Optional[float] = Form(None),
+        pool_timeout: Optional[float] = Form(None),
+        streaming: Optional[bool] = Form(None),
+        stream_idle_timeout: Optional[float] = Form(None),
+        non_stream_timeout: Optional[float] = Form(None),
+        office_password: Optional[str] = Form(None),
+        html_exporter_options_json: Optional[str] = Form(None, description="HTML导出选项JSON，如{\"cdn\": false, \"include_hidden_slides\": true}"),
+        md2docx_engine: Optional[str] = Form(INHERIT, description="inherit继承配置；none禁用DOCX导出；python/pandoc/auto选择引擎"),
         retry: int = Form(default_params["retry"], description="失败重试次数"),
         thinking: str = Form("default", description="思考模式: default, enable, disable"),
         custom_prompt: Optional[str] = Form("", description="自定义系统提示词"),
@@ -844,23 +1031,25 @@ async def service_flat_translate(
         rpm: Optional[int] = Form(None, description="RPM (每分钟请求数) 限制"),
         tpm: Optional[int] = Form(None, description="TPM (每分钟 Token 数) 限制"),
         provider: Optional[str] = Form("", description="LLM 提供商标识 (用于特定平台的特殊处理)"),
-        insert_mode: str = Form("replace", description="插入模式: replace(替换), append(追加), prepend(前置)"),
-        separator: str = Form("\n", description="追加/前置时的分隔符"),
-        segment_mode: str = Form("line", description="[Txt专用] 分段模式: line(按行), paragraph(按段), none(全文)"),
+        insert_mode: Optional[str] = Form(None, description="插入模式: replace(替换), append(追加), prepend(前置)"),
+        separator: Optional[str] = Form(None, description="追加/前置时的分隔符"),
+        segment_mode: Optional[str] = Form(None, description="[Txt专用] 分段模式: line(按行), paragraph(按段), none(全文)"),
         translate_regions: Optional[List[str]] = Form(None, description="[Xlsx专用] 翻译区域列表, 如 'Sheet1!A1:B10'"),
-        convert_engine: Optional[ConvertEngineType] = Form("mineru",
-                                                           description="[PDF/MD] 解析引擎: mineru, docling, identity,mineru_deploy"),
+        convert_engine: Optional[ConvertEngineType] = Form(None,
+                                                           description="[PDF/MD] 解析引擎: mineru, identity,mineru_deploy。留空时按文件后缀自动选择。"),
         mineru_token: Optional[str] = Form("", description="[MinerU Cloud] API Token"),
-        model_version: str = Form("vlm", description="[MinerU Cloud] 模型版本: vlm, pipeline"),
+        model_version: str = Form("vlm", description="[MinerU Cloud] 模型版本: vlm, pipeline, MinerU-HTML"),
         mineru_language: str = Form("ch", description="[MinerU Cloud] 识别语言: ch, ch_server, en, japan, korean, chinese_cht, ta, te, ka, el, th, latin, arabic, cyrillic, east_slavic, devanagari"),
         formula_ocr: bool = Form(True, description="[PDF] 是否启用公式识别"),
-        code_ocr: bool = Form(True, description="[Docling] 是否启用代码块识别"),
         mineru_deploy_base_url: str = Form("http://127.0.0.1:8000", description="[MinerU Local] 服务地址"),
-        mineru_deploy_backend: str = Form("hybrid-auto-engine",
-                                          description="[MinerU Local] 后端类型: pipeline, vlm-auto-engine, vlm-http-client, hybrid-auto-engine, hybrid-http-client"),
+        mineru_deploy_api_key: Optional[str] = Form(None, description="[MinerU Local] 可选的服务鉴权密钥，空值回退到环境变量"),
+        mineru_deploy_backend: str = Form("hybrid-engine",
+                                          description="[MinerU Local] 后端类型: pipeline, vlm-engine, vlm-http-client, hybrid-engine, hybrid-http-client"),
+        mineru_deploy_effort: str = Form("medium", description="[MinerU Local] Hybrid 解析强度: medium, high"),
         mineru_deploy_parse_method: str = Form("auto", description="[MinerU Local] 解析方法: auto, txt, ocr"),
         mineru_deploy_formula_enable: bool = Form(True, description="[MinerU Local] 是否启用公式"),
         mineru_deploy_table_enable: bool = Form(True, description="[MinerU Local] 是否启用表格"),
+        mineru_deploy_image_analysis: bool = Form(True, description="[MinerU Local] 是否启用图片/图表分析"),
         mineru_deploy_start_page_id: int = Form(0, description="[MinerU Local] 起始页码"),
         mineru_deploy_end_page_id: int = Form(99999, description="[MinerU Local] 结束页码"),
         mineru_deploy_lang_list: Optional[List[str]] = Form(None, description="[MinerU Local] 语言列表"),
@@ -874,11 +1063,14 @@ async def service_flat_translate(
         extra_body_json: Optional[str] = Form("", description="额外请求体参数 JSON 字符串, 会合并到 API 请求中")
 ):
     task_id = uuid.uuid4().hex[:8]
-    current_task_id.set(task_id)
-    
+
     try:
+        _enforce_upload_limit(getattr(file, "size", None) or 0)
         file_contents = await file.read()
+        _enforce_upload_limit(len(file_contents))
         original_filename = file.filename or "uploaded_file"
+    except HTTPException:
+        raise
     except Exception as e:
         raise HTTPException(status_code=500, detail=f"文件读取失败: {mask_secrets(str(e))}")
 
@@ -907,6 +1099,13 @@ async def service_flat_translate(
         except Exception as e:
             raise HTTPException(status_code=400, detail=f"extra_body_json 解析失败: {mask_secrets(str(e))}")
 
+    parsed_html_options = None
+    if html_exporter_options_json:
+        try:
+            parsed_html_options = json.loads(html_exporter_options_json)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail="html_exporter_options_json 必须是有效JSON") from exc
+    submitted_form = await request.form()
     payload_dict = {
         "workflow_type": workflow_type,
         "base_url": base_url,
@@ -919,6 +1118,16 @@ async def service_flat_translate(
         "temperature": temperature,
         "top_p": top_p,
         "timeout": timeout,
+        "connect_timeout": connect_timeout,
+        "read_timeout": read_timeout,
+        "write_timeout": write_timeout,
+        "pool_timeout": pool_timeout,
+        "streaming": streaming,
+        "stream_idle_timeout": stream_idle_timeout,
+        "non_stream_timeout": non_stream_timeout,
+        "office_password": office_password,
+        "html_exporter_options": parsed_html_options,
+        "md2docx_engine": md2docx_engine,
         "retry": retry,
         "thinking": thinking,
         "custom_prompt": custom_prompt,
@@ -936,12 +1145,14 @@ async def service_flat_translate(
         "model_version": model_version,
         "mineru_language": mineru_language,
         "formula_ocr": formula_ocr,
-        "code_ocr": code_ocr,
         "mineru_deploy_base_url": mineru_deploy_base_url,
+        "mineru_deploy_api_key": mineru_deploy_api_key,
         "mineru_deploy_backend": mineru_deploy_backend,
+        "mineru_deploy_effort": mineru_deploy_effort,
         "mineru_deploy_parse_method": mineru_deploy_parse_method,
         "mineru_deploy_formula_enable": mineru_deploy_formula_enable,
         "mineru_deploy_table_enable": mineru_deploy_table_enable,
+        "mineru_deploy_image_analysis": mineru_deploy_image_analysis,
         "mineru_deploy_start_page_id": mineru_deploy_start_page_id,
         "mineru_deploy_end_page_id": mineru_deploy_end_page_id,
         "mineru_deploy_lang_list": mineru_deploy_lang_list,
@@ -956,10 +1167,28 @@ async def service_flat_translate(
     if extra_body_json and extra_body_json.strip():
         payload_dict["extra_body"] = extra_body_json
 
-    payload_dict = {
-        k: v for k, v in payload_dict.items()
-        if v is not None and (not isinstance(v, str) or v != "")
-    }
+    aliases = {"html_exporter_options": "html_exporter_options_json",
+               "glossary_dict": "glossary_dict_json",
+               "glossary_agent_config": "glossary_agent_config_json", "extra_body": "extra_body_json"}
+    payload_dict = {key: value for key, value in payload_dict.items()
+                    if aliases.get(key, key) in submitted_form or key in {"workflow_type", "skip_translate"}}
+    # FastAPI coerces an empty form string to the parameter default (or None),
+    # so read the documented empty text overrides from the raw form instead.
+    for key in EMPTY_TEXT_OVERRIDE_FIELDS:
+        form_key = aliases.get(key, key)
+        if form_key in submitted_form:
+            payload_dict[key] = str(submitted_form[form_key])
+    engine = payload_dict.get("md2docx_engine", INHERIT)
+    if engine in (INHERIT, "", None):
+        payload_dict.pop("md2docx_engine", None)
+    elif engine in ("none", "null"):
+        payload_dict["md2docx_engine"] = None
+    # Empty strings mean "not provided" (legacy form clients send them for
+    # unset selects) except for the documented empty text overrides. The flat
+    # form cannot express JSON null, so empty timeouts are unset, not cleared.
+    payload_dict = {key: value for key, value in payload_dict.items()
+                    if (value is not None or key == "md2docx_engine")
+                    and (value != "" or key in EMPTY_TEXT_OVERRIDE_FIELDS)}
 
     # Note: For auto workflow type, we leave it as "auto" and let
     # translation_service.start_translation handle the detection,
@@ -977,6 +1206,9 @@ async def service_flat_translate(
             file_contents=file_contents,
             original_filename=original_filename
         )
+    except HTTPException:
+        # 保留 start_translation 抛出的 400/429 等语义，避免客户端错误被改写为 500。
+        raise
     except Exception as e:
         raise HTTPException(status_code=500, detail=f"内部翻译错误: {mask_secrets(str(e))}")
 
@@ -999,6 +1231,16 @@ async def service_flat_translate(
         await task
 
     task_state = translation_service.get_task_state(task_id)
+
+    if not task_state:
+        # 任务可能已被并发请求 /release 释放。
+        raise HTTPException(status_code=410, detail=f"任务 '{task_id}' 已被释放，无法获取结果。")
+
+    if task_state.get("cancelled"):
+        raise HTTPException(
+            status_code=409,
+            detail=f"翻译任务已取消: {task_state.get('status_message', '')}",
+        )
 
     if task_state.get("error_flag"):
         error_msg = task_state.get("status_message", "未知错误")
@@ -1043,7 +1285,7 @@ async def main_page():
         "Pragma": "no-cache",
         "Expires": "0",
     }
-    return FileResponse(index_path, headers=no_cache_headers)
+    return FileResponse(index_path, media_type="text/html", headers=no_cache_headers)
 
 
 @app.get("/admin", response_class=HTMLResponse, include_in_schema=False)
@@ -1056,7 +1298,7 @@ async def main_page_admin():
         "Pragma": "no-cache",
         "Expires": "0",
     }
-    return FileResponse(index_path, headers=no_cache_headers)
+    return FileResponse(index_path, media_type="text/html", headers=no_cache_headers)
 
 
 @app.get("/docs", include_in_schema=False)
@@ -1104,16 +1346,18 @@ def find_free_port(start_port):
 def run_app(host=None, port: int | None = None, enable_CORS=False,
             allow_origin_regex=r"^(https?://.*|null|file://.*)$",
             with_mcp: bool = False):
-    initial_port = port or int(os.environ.get("DOCUTRANSLATE_PORT", 8010))
+    initial_port = port or PORT
     try:
         port_to_use = find_free_port(initial_port)
         if port_to_use != initial_port:
-            print(f"端口 {initial_port} 被占用，将使用端口 {port_to_use} 代替")
-        print(f"正在启动 DocuTranslate WebUI 版本号：{__version__}")
+            global_logger.warning(
+                "端口 %s 被占用，将使用端口 %s", initial_port, port_to_use
+            )
+        global_logger.info("正在启动 DocuTranslate WebUI %s", __version__)
         app.state.port_to_use = port_to_use
         app.state.with_mcp = with_mcp
         if enable_CORS:
-            print(f"已开启跨域，allow_origin_regex：{allow_origin_regex}")
+            global_logger.info("已开启跨域: allow_origin_regex=%s", allow_origin_regex)
             app.add_middleware(
                 CORSMiddleware,
                 allow_origin_regex=allow_origin_regex,
@@ -1136,7 +1380,7 @@ def run_app(host=None, port: int | None = None, enable_CORS=False,
 
         uvicorn.run(app, host=host, port=port_to_use, workers=1)
     except Exception as e:
-        print(f"启动失败: {e}")
+        global_logger.exception("启动失败: %s", e)
 
 
 if __name__ == "__main__":

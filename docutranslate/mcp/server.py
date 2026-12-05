@@ -13,31 +13,25 @@ to ensure consistent task management between the Web backend and MCP server.
 import asyncio
 import base64
 import os
-from pathlib import Path
-from typing import Any, Dict, Optional, List
+from typing import Any, Dict, Optional, List, Union, Literal
 
-
-def _load_dotenv():
-    """Load environment variables from .env file if python-dotenv is available"""
-    try:
-        from dotenv import load_dotenv
-        # Try to load .env from current directory first, then parent directories
-        env_path = None
-        current_dir = Path.cwd()
-        for dir_path in [current_dir] + list(current_dir.parents):
-            candidate = dir_path / ".env"
-            if candidate.exists():
-                env_path = candidate
-                break
-        if env_path:
-            load_dotenv(env_path)
-    except ImportError:
-        # python-dotenv not installed, silently skip
-        pass
-
-
-# Load .env file on module import
-_load_dotenv()
+# Import config to load .env and make config values available
+from docutranslate.config import (
+    PORT,
+    # BaseWorkflowParams defaults
+    API_KEY, BASE_URL, MODEL_ID, TO_LANG, PROVIDER,
+    CHUNK_SIZE, CONCURRENT, TEMPERATURE, TOP_P, TIMEOUT,
+    THINKING, RETRY, SYSTEM_PROXY_ENABLE,
+    CUSTOM_PROMPT, FORCE_JSON, RPM, TPM,
+    EXTRA_BODY, GLOSSARY_GENERATE_ENABLE,
+    # MarkdownWorkflowParams defaults
+    CONVERT_ENGINE, MD2DOCX_ENGINE, MINERU_TOKEN, MODEL_VERSION,
+    FORMULA_OCR, MINERU_LANGUAGE,
+    MINERU_DEPLOY_BASE_URL, MINERU_DEPLOY_API_KEY, MINERU_DEPLOY_BACKEND, MINERU_DEPLOY_EFFORT,
+    MINERU_DEPLOY_PARSE_METHOD, MINERU_DEPLOY_TABLE_ENABLE,
+    MINERU_DEPLOY_FORMULA_ENABLE, MINERU_DEPLOY_IMAGE_ANALYSIS,
+    MINERU_DEPLOY_START_PAGE_ID, MINERU_DEPLOY_END_PAGE_ID, MINERU_DEPLOY_SERVER_URL,
+)
 
 # Shared server layer imports
 from docutranslate.server import (
@@ -46,12 +40,31 @@ from docutranslate.server import (
 )
 
 from docutranslate import __version__
-from docutranslate.core.schemas import TranslatePayload
+from docutranslate.core.schemas import TranslatePayload, BaseWorkflowParams, UniversalParamsMixin
+from docutranslate.core.params import INHERIT, normalize_empty_text
+from docutranslate.core.task_status import task_status, task_statistics
+from docutranslate.core.file_types import formats_info
+from docutranslate.logger import global_logger
 from pydantic import TypeAdapter
 
 # MCP Server configuration
 SERVER_NAME = "docutranslate"
 SERVER_VERSION = __version__
+
+# Optional client settings stored by configure_client and forwarded verbatim to
+# submit_task (md2docx_engine has dedicated inherit/null semantics).
+_CONFIGURE_PASSTHROUGH_FIELDS = (
+    "api_key", "base_url", "model_id", "provider", "to_lang", "thinking",
+    "chunk_size", "concurrent", "temperature", "top_p", "retry", "timeout",
+    "system_proxy_enable", "force_json", "rpm", "tpm", "custom_prompt",
+    "convert_engine", "mineru_token", "model_version", "formula_ocr",
+    "mineru_language", "mineru_deploy_base_url", "mineru_deploy_api_key",
+    "mineru_deploy_backend", "mineru_deploy_effort",
+    "mineru_deploy_parse_method", "mineru_deploy_formula_enable",
+    "mineru_deploy_table_enable", "mineru_deploy_image_analysis",
+    "mineru_deploy_start_page_id", "mineru_deploy_end_page_id",
+    "mineru_deploy_lang_list", "mineru_deploy_server_url",
+)
 
 
 def _format_json(data: Any) -> str:
@@ -62,25 +75,7 @@ def _format_json(data: Any) -> str:
 
 def _get_formats_info() -> Dict[str, Any]:
     """Get information about supported formats"""
-    return {
-        "input_formats": [
-            "pdf", "docx", "doc", "xlsx", "xls", "csv", "md", "markdown",
-            "txt", "json", "epub", "srt", "ass", "pptx", "ppt", "html", "htm",
-            "png", "jpg"
-        ],
-        "output_formats_by_workflow": {
-            "markdown_based": ["html", "markdown", "markdown_zip", "docx"],
-            "txt": ["txt"],
-            "json": ["json"],
-            "xlsx": ["xlsx", "csv", "html"],
-            "docx": ["docx", "html"],
-            "srt": ["srt", "html"],
-            "epub": ["epub", "html"],
-            "html": ["html"],
-            "ass": ["ass", "html"],
-            "pptx": ["pptx", "html"],
-        },
-    }
+    return formats_info()
 
 
 def _task_state_to_dict(task_id: str, task_state: Optional[Dict[str, Any]]) -> Dict[str, Any]:
@@ -88,17 +83,16 @@ def _task_state_to_dict(task_id: str, task_state: Optional[Dict[str, Any]]) -> D
     if not task_state:
         return {"task_id": task_id, "status": "not_found", "error": "Task not found"}
 
-    status = "idle"
-    if task_state.get("is_processing"):
-        status = "running"
-    elif task_state.get("error_flag"):
-        status = "error"
-    elif task_state.get("download_ready"):
-        status = "completed"
+    status = task_status(task_state)
 
     return {
         "task_id": task_id,
         "status": status,
+        "cancelled": task_state.get("cancelled", False),
+        "statistics": task_statistics(task_state),
+        "original_filename": task_state.get("original_filename"),
+        "task_start_time": task_state.get("task_start_time"),
+        "task_end_time": task_state.get("task_end_time"),
         "status_message": task_state.get("status_message", ""),
         "progress_percent": task_state.get("progress_percent", 0),
         "download_ready": task_state.get("download_ready", False),
@@ -112,22 +106,24 @@ def _task_state_to_dict(task_id: str, task_state: Optional[Dict[str, Any]]) -> D
 # ===========================================================================
 
 try:
-    from mcp.server.fastmcp import FastMCP, Context
+    # mcp 2.x：FastMCP 改名为 MCPServer，并且 host/port 不再是构造参数，
+    # 而是传给 run() / sse_app()（见下面的 run_mcp_server）。
+    from mcp.server.mcpserver import MCPServer, Context
 
     MCP_AVAILABLE = True
 except ImportError:
     MCP_AVAILABLE = False
-    FastMCP = None
+    MCPServer = None
     Context = None
 
-if MCP_AVAILABLE and FastMCP is not None and Context is not None:
+if MCP_AVAILABLE and MCPServer is not None and Context is not None:
 
     def create_mcp_server(
             host: str = "127.0.0.1",
             port: int = 8000,
             translation_service: Optional[TranslationService] = None,
     ):
-        """Create and configure the FastMCP server
+        """Create and configure the MCP server
 
         Args:
             host: Host address for SSE/streamable-http transport
@@ -135,24 +131,60 @@ if MCP_AVAILABLE and FastMCP is not None and Context is not None:
             translation_service: Optional TranslationService instance (uses global if not provided)
 
         Returns:
-            Configured FastMCP server
+            Configured MCP server
         """
         # Use provided translation service or get the global one
         service = translation_service or get_translation_service()
 
-        # Client configuration - load from environment variables first
+        # Client configuration - load from config.py (which reads .env)
         client_config = {
-            "api_key": os.environ.get("DOCUTRANSLATE_API_KEY", ""),
-            "base_url": os.environ.get("DOCUTRANSLATE_BASE_URL", ""),
-            "model_id": os.environ.get("DOCUTRANSLATE_MODEL_ID", ""),
-            "to_lang": os.environ.get("DOCUTRANSLATE_TO_LANG", "中文"),
-            "concurrent": int(os.environ.get("DOCUTRANSLATE_CONCURRENT", "10")),
-            "convert_engine": os.environ.get("DOCUTRANSLATE_CONVERT_ENGINE", ""),
-            "mineru_token": os.environ.get("DOCUTRANSLATE_MINERU_TOKEN", ""),
+            # Basic LLM settings
+            "api_key": API_KEY,
+            "base_url": BASE_URL,
+            "model_id": MODEL_ID,
+            "provider": PROVIDER,
+            "to_lang": TO_LANG,
+            "thinking": THINKING,
+            "chunk_size": CHUNK_SIZE,
+            "concurrent": CONCURRENT,
+            "temperature": TEMPERATURE,
+            "top_p": TOP_P,
+            "retry": RETRY,
+            "timeout": TIMEOUT,
+            "system_proxy_enable": SYSTEM_PROXY_ENABLE,
+            "force_json": FORCE_JSON,
+            "rpm": RPM,
+            "tpm": TPM,
+            "custom_prompt": CUSTOM_PROMPT,
+            "extra_body": EXTRA_BODY,
+            "glossary_generate_enable": GLOSSARY_GENERATE_ENABLE,
+            # Convert engine settings
+            "convert_engine": CONVERT_ENGINE if CONVERT_ENGINE in ("mineru", "mineru_deploy") else None,
+            "md2docx_engine": MD2DOCX_ENGINE,
+            # MinerU settings
+            "mineru_token": MINERU_TOKEN,
+            "model_version": MODEL_VERSION,
+            "formula_ocr": FORMULA_OCR,
+            "mineru_language": MINERU_LANGUAGE,
+            # MinerU Deploy settings
+            "mineru_deploy_base_url": MINERU_DEPLOY_BASE_URL,
+            "mineru_deploy_api_key": MINERU_DEPLOY_API_KEY,
+            "mineru_deploy_backend": MINERU_DEPLOY_BACKEND,
+            "mineru_deploy_effort": MINERU_DEPLOY_EFFORT,
+            "mineru_deploy_parse_method": MINERU_DEPLOY_PARSE_METHOD,
+            "mineru_deploy_formula_enable": MINERU_DEPLOY_FORMULA_ENABLE,
+            "mineru_deploy_table_enable": MINERU_DEPLOY_TABLE_ENABLE,
+            "mineru_deploy_image_analysis": MINERU_DEPLOY_IMAGE_ANALYSIS,
+            "mineru_deploy_start_page_id": MINERU_DEPLOY_START_PAGE_ID,
+            "mineru_deploy_end_page_id": MINERU_DEPLOY_END_PAGE_ID,
+            "mineru_deploy_lang_list": None,  # List type, not supported via env
+            "mineru_deploy_server_url": MINERU_DEPLOY_SERVER_URL,
+            # TextWorkflowParams defaults
+
         }
 
-        # Create FastMCP instance
-        mcp = FastMCP(
+        # Create the MCP server（host/port 不在这里设置，见 run_mcp_server）
+        mcp = MCPServer(
             name=SERVER_NAME,
             instructions="DocuTranslate MCP server for document translation. "
                          "Step 1: Use submit_task to start a translation task, "
@@ -161,8 +193,6 @@ if MCP_AVAILABLE and FastMCP is not None and Context is not None:
                          "Step 3: Use download_file to save translations or attachments (set auto_release=True to automatically clean up resources after download), "
                          "Step 4 (optional): Use release_task to manually clean up resources when done. "
                          "The translation uses the full workflow engine from DocuTranslate.",
-            host=host,
-            port=port,
         )
 
         @mcp.tool()
@@ -178,19 +208,63 @@ if MCP_AVAILABLE and FastMCP is not None and Context is not None:
                 "version": __version__,
                 "status": "ready",
                 "client_configured": is_configured,
-                "active_tasks": len(service.tasks_state),
+                "active_tasks": sum(bool(state.get("is_processing")) for state in service.tasks_state.values()),
             }
             return f"Server Status:\n{_format_json(status_info)}"
 
         @mcp.tool()
         async def configure_client(
+                # Basic LLM settings
                 api_key: Optional[str] = None,
                 base_url: Optional[str] = None,
                 model_id: Optional[str] = None,
+                provider: Optional[str] = None,
                 to_lang: Optional[str] = None,
+                thinking: Optional[str] = None,
+                chunk_size: Optional[int] = None,
                 concurrent: Optional[int] = None,
+                temperature: Optional[float] = None,
+                top_p: Optional[float] = None,
+                retry: Optional[int] = None,
+                timeout: Optional[int] = None,
+                connect_timeout: Optional[float] = None,
+                read_timeout: Union[float, None, Literal["inherit"]] = INHERIT,
+                write_timeout: Optional[float] = None,
+                pool_timeout: Optional[float] = None,
+                streaming: Optional[bool] = None,
+                stream_idle_timeout: Optional[float] = None,
+                non_stream_timeout: Union[float, None, Literal["inherit"]] = INHERIT,
+                system_proxy_enable: Optional[bool] = None,
+                force_json: Optional[bool] = None,
+                rpm: Optional[int] = None,
+                tpm: Optional[int] = None,
+                custom_prompt: Optional[str] = None,
+                extra_body: Optional[str] = None,
+                glossary_generate_enable: Optional[bool] = None,
+                insert_mode: Optional[str] = None,
+                separator: Optional[str] = None,
+                segment_mode: Optional[str] = None,
+                # Convert engine settings
                 convert_engine: Optional[str] = None,
+                md2docx_engine: Optional[str] = INHERIT,
+                # MinerU settings
                 mineru_token: Optional[str] = None,
+                model_version: Optional[str] = None,
+                formula_ocr: Optional[bool] = None,
+                mineru_language: Optional[str] = None,
+                # MinerU Deploy settings
+                mineru_deploy_base_url: Optional[str] = None,
+                mineru_deploy_api_key: Optional[str] = None,
+                mineru_deploy_backend: Optional[str] = None,
+                mineru_deploy_effort: Optional[str] = None,
+                mineru_deploy_parse_method: Optional[str] = None,
+                mineru_deploy_formula_enable: Optional[bool] = None,
+                mineru_deploy_table_enable: Optional[bool] = None,
+                mineru_deploy_image_analysis: Optional[bool] = None,
+                mineru_deploy_start_page_id: Optional[int] = None,
+                mineru_deploy_end_page_id: Optional[int] = None,
+                mineru_deploy_lang_list: Optional[List[str]] = None,
+                mineru_deploy_server_url: Optional[str] = None,
         ) -> str:
             """Configure the DocuTranslate client LLM settings.
             If already configured via environment variables, this tool can override them.
@@ -199,25 +273,62 @@ if MCP_AVAILABLE and FastMCP is not None and Context is not None:
                 api_key: AI platform API key
                 base_url: AI platform base URL
                 model_id: Model ID to use
+                provider: LLM provider identifier
                 to_lang: Target language (default: 中文)
+                thinking: Thinking mode (default, enable, disable)
+                chunk_size: Text chunk size for translation
                 concurrent: Number of concurrent requests (default: 10)
-                convert_engine: PDF conversion engine
-                mineru_token: MinerU API token
+                temperature: LLM temperature parameter
+                top_p: LLM top_p parameter
+                retry: Number of retries for failed chunks
+                timeout: Total timeout per chunk, including all retries, in seconds
+                system_proxy_enable: Enable system proxy
+                force_json: Force JSON output
+                rpm: RPM limit (Requests Per Minute)
+                tpm: TPM limit (Tokens Per Minute)
+                custom_prompt: Custom system prompt
+                convert_engine: PDF conversion engine (identity, mineru, mineru_deploy)
+                md2docx_engine: Markdown to docx engine; inherit keeps config, null disables DOCX
+                mineru_token: MinerU Cloud API Token
+                model_version: MinerU Cloud model version (pipeline, vlm, MinerU-HTML)
+                formula_ocr: Enable formula OCR
+                mineru_language: MinerU Cloud language option
+                mineru_deploy_base_url: MinerU local deployment base URL
+                mineru_deploy_api_key: Optional key for the local parsing service (empty uses environment default)
+                mineru_deploy_backend: MinerU local backend/tier (pipeline, vlm-engine, vlm-http-client, hybrid-engine, hybrid-http-client, flash, basic, standard, advanced)
+                mineru_deploy_effort: Hybrid parsing effort (medium, high)
+                mineru_deploy_parse_method: MinerU parse method (auto, txt, ocr)
+                mineru_deploy_formula_enable: Enable formula parsing
+                mineru_deploy_table_enable: Enable table parsing
+                mineru_deploy_image_analysis: Enable image/chart analysis
+                mineru_deploy_start_page_id: Start page ID
+                mineru_deploy_end_page_id: End page ID
+                mineru_deploy_lang_list: Language list
+                mineru_deploy_server_url: MinerU Server URL
             """
-            if api_key is not None:
-                client_config["api_key"] = api_key
-            if base_url is not None:
-                client_config["base_url"] = base_url
-            if model_id is not None:
-                client_config["model_id"] = model_id
-            if to_lang is not None:
-                client_config["to_lang"] = to_lang
-            if concurrent is not None:
-                client_config["concurrent"] = concurrent
-            if convert_engine is not None:
-                client_config["convert_engine"] = convert_engine
-            if mineru_token is not None:
-                client_config["mineru_token"] = mineru_token
+            config_options = locals().copy()
+            # Empty strings mean "not provided" for typed options; only the
+            # documented text overrides (separator/custom_prompt) keep an empty
+            # value. md2docx_engine "" inherits the configured engine.
+            for field in ("extra_body", "insert_mode", "separator", "segment_mode",
+                          *_CONFIGURE_PASSTHROUGH_FIELDS):
+                config_options[field] = normalize_empty_text(field, config_options[field])
+            if config_options["md2docx_engine"] == "":
+                config_options["md2docx_engine"] = INHERIT
+            for field in ("connect_timeout", "read_timeout", "write_timeout", "pool_timeout",
+                          "streaming", "stream_idle_timeout", "non_stream_timeout", "extra_body",
+                          "glossary_generate_enable", "insert_mode", "separator", "segment_mode"):
+                value = config_options[field]
+                if value != INHERIT and (value is not None or field in {"read_timeout", "non_stream_timeout"}):
+                    client_config[field] = value
+            # Basic LLM, MinerU and workflow options
+            for field in _CONFIGURE_PASSTHROUGH_FIELDS:
+                value = config_options[field]
+                if value is not None:
+                    client_config[field] = value
+            # Convert engine settings
+            if config_options["md2docx_engine"] != INHERIT:
+                client_config["md2docx_engine"] = config_options["md2docx_engine"]
 
             # Check if we have the required config
             has_required = bool(
@@ -246,12 +357,32 @@ if MCP_AVAILABLE and FastMCP is not None and Context is not None:
             """Get current client configuration (without sensitive data like API keys)."""
             # Mask sensitive data
             masked_config = client_config.copy()
+            if masked_config.get("mineru_deploy_api_key"):
+                masked_config["mineru_deploy_api_key"] = "****"
+            # Mask API key
             if masked_config.get("api_key"):
                 key = masked_config["api_key"]
                 masked_config["api_key"] = key[:4] + "..." + key[-4:] if len(key) > 8 else "****"
+            # Mask mineru_token
             if masked_config.get("mineru_token"):
                 token = masked_config["mineru_token"]
                 masked_config["mineru_token"] = token[:4] + "..." + token[-4:] if len(token) > 8 else "****"
+            # Extra body may contain provider-specific credentials.
+            if masked_config.get("extra_body"):
+                masked_config["extra_body"] = "****"
+
+            from urllib.parse import urlparse
+
+            for field_name in ("base_url", "mineru_deploy_base_url", "mineru_deploy_server_url"):
+                url = masked_config.get(field_name)
+                if not url:
+                    continue
+                parsed = urlparse(url)
+                # netloc can include user:password@host; retain only the host/port.
+                masked_config[field_name] = (
+                    f"{parsed.scheme}://{parsed.netloc.rsplit('@', 1)[-1]}/..."
+                    if parsed.netloc else "****"
+                )
             return f"Current Client Configuration:\n{_format_json(masked_config)}"
 
         @mcp.tool()
@@ -263,47 +394,58 @@ if MCP_AVAILABLE and FastMCP is not None and Context is not None:
                 to_lang: Optional[str] = None,
                 workflow_type: str = "auto",
                 skip_translate: bool = False,
-                glossary_generate_enable: bool = False,
+                glossary_generate_enable: Optional[bool] = None,
                 glossary_dict_json: str = "",
                 glossary_agent_config_json: str = "",
-                extra_body_json: str = "",
+                extra_body_json: Optional[str] = None,
                 # LLM 进阶参数
                 chunk_size: Optional[int] = None,
                 concurrent: Optional[int] = None,
                 temperature: Optional[float] = None,
                 top_p: Optional[float] = None,
                 timeout: Optional[int] = None,
+                connect_timeout: Optional[float] = None,
+                read_timeout: Union[float, None, Literal["inherit"]] = INHERIT,
+                write_timeout: Optional[float] = None,
+                pool_timeout: Optional[float] = None,
+                streaming: Optional[bool] = None,
+                stream_idle_timeout: Optional[float] = None,
+                non_stream_timeout: Union[float, None, Literal["inherit"]] = INHERIT,
                 thinking: Optional[str] = None,
                 retry: Optional[int] = None,
                 system_proxy_enable: Optional[bool] = None,
-                custom_prompt: str = "",
+                custom_prompt: Optional[str] = None,
                 force_json: Optional[bool] = None,
                 rpm: Optional[int] = None,
                 tpm: Optional[int] = None,
                 provider: Optional[str] = None,
                 # Markdown 工作流参数
                 convert_engine: Optional[str] = None,
-                md2docx_engine: Optional[str] = None,
-                mineru_token: str = "",
+                md2docx_engine: Optional[str] = INHERIT,
+                mineru_token: Optional[str] = None,
                 model_version: Optional[str] = None,
                 formula_ocr: Optional[bool] = None,
-                code_ocr: Optional[bool] = None,
                 mineru_language: Optional[str] = None,
                 mineru_deploy_base_url: Optional[str] = None,
+                mineru_deploy_api_key: Optional[str] = None,
                 mineru_deploy_backend: Optional[str] = None,
+                mineru_deploy_effort: Optional[str] = None,
                 mineru_deploy_parse_method: Optional[str] = None,
                 mineru_deploy_table_enable: Optional[bool] = None,
                 mineru_deploy_formula_enable: Optional[bool] = None,
+                mineru_deploy_image_analysis: Optional[bool] = None,
                 mineru_deploy_start_page_id: Optional[int] = None,
                 mineru_deploy_end_page_id: Optional[int] = None,
                 mineru_deploy_lang_list: Optional[List[str]] = None,
-                mineru_deploy_server_url: str = "",
+                mineru_deploy_server_url: Optional[str] = None,
                 # 其他工作流参数
                 insert_mode: Optional[str] = None,
                 separator: Optional[str] = None,
                 segment_mode: Optional[str] = None,
                 translate_regions: Optional[List[str]] = None,
                 json_paths: Optional[List[str]] = None,
+                office_password: Optional[str] = None,
+                html_exporter_options: Optional[Dict[str, Any]] = None,
         ) -> str:
             """Submit a translation task (asynchronous, returns immediately).
             Use get_task_status to check progress. When complete, it will show
@@ -325,7 +467,7 @@ if MCP_AVAILABLE and FastMCP is not None and Context is not None:
                 chunk_size: Text chunk size for translation
                 concurrent: Number of concurrent requests
                 temperature: LLM temperature parameter
-                timeout: Request timeout in seconds
+                timeout: Total timeout per chunk, including all retries, in seconds
                 thinking: Thinking mode (default, enable, disable)
                 retry: Number of retries for failed chunks
                 system_proxy_enable: Enable system proxy
@@ -334,18 +476,20 @@ if MCP_AVAILABLE and FastMCP is not None and Context is not None:
                 rpm: RPM limit (Requests Per Minute)
                 tpm: TPM limit (Tokens Per Minute)
                 provider: LLM provider identifier
-                convert_engine: PDF conversion engine (identity, mineru, docling, mineru_deploy)
-                md2docx_engine: Markdown to docx engine (python, pandoc, auto)
+                convert_engine: PDF conversion engine (identity, mineru, mineru_deploy)
+                md2docx_engine: Markdown to docx engine; inherit keeps config, null disables DOCX
                 mineru_token: MinerU Cloud API Token
-                model_version: MinerU Cloud model version (pipeline, vlm)
+                model_version: MinerU Cloud model version (pipeline, vlm, MinerU-HTML)
                 formula_ocr: Enable formula OCR
-                code_ocr: Enable code block OCR
                 mineru_language: MinerU Cloud language option (ch, ch_server, en, japan, korean, chinese_cht, ta, te, ka, el, th, latin, arabic, cyrillic, east_slavic, devanagari)
                 mineru_deploy_base_url: MinerU local deployment base URL
-                mineru_deploy_backend: MinerU local backend type
+                mineru_deploy_api_key: Optional key for the local parsing service (empty uses environment default)
+                mineru_deploy_backend: MinerU local backend/tier (pipeline, vlm-engine, vlm-http-client, hybrid-engine, hybrid-http-client, flash, basic, standard, advanced)
+                mineru_deploy_effort: Hybrid parsing effort (medium, high)
                 mineru_deploy_parse_method: MinerU parse method (auto, txt, ocr)
                 mineru_deploy_table_enable: Enable table parsing
                 mineru_deploy_formula_enable: Enable formula parsing
+                mineru_deploy_image_analysis: Enable image/chart analysis
                 mineru_deploy_start_page_id: Start page ID
                 mineru_deploy_end_page_id: End page ID
                 mineru_deploy_lang_list: Language list
@@ -355,7 +499,9 @@ if MCP_AVAILABLE and FastMCP is not None and Context is not None:
                 segment_mode: [Txt only] Segment mode (line, paragraph, none)
                 translate_regions: [Xlsx only] Translation regions list
                 json_paths: [Json only] JsonPath expressions list
+                office_password: [Docx/Xlsx only] Password for encrypted files
             """
+            request_options = locals().copy()
             # Ensure service is properly initialized with event loop and httpx_client
             if service.main_event_loop is None:
                 service.main_event_loop = asyncio.get_running_loop()
@@ -427,109 +573,35 @@ if MCP_AVAILABLE and FastMCP is not None and Context is not None:
                 except Exception as e:
                     return f"Error parsing extra_body_json: {e}"
 
-            # Build payload dict - use AutoWorkflowParams with extra=allow
-            # This avoids validation errors for workflow-specific optional fields
-            # Use client_config for defaults if parameters not provided
-            payload_dict = {
-                "workflow_type": workflow_type,
-                "to_lang": to_lang or client_config["to_lang"] or "中文",
-                "skip_translate": skip_translate,
-                "glossary_generate_enable": glossary_generate_enable,
-                "glossary_dict": parsed_glossary_dict,
-                "glossary_agent_config": parsed_glossary_agent,
-            }
-            # Add extra_body if provided
-            if extra_body_json and extra_body_json.strip():
-                payload_dict["extra_body"] = extra_body_json
-
-            # Add AI config - use parameter if provided, otherwise use client_config
-            use_api_key = api_key or client_config["api_key"]
-            use_base_url = base_url or client_config["base_url"]
-            use_model_id = model_id or client_config["model_id"]
-
-            if use_api_key:
-                payload_dict["api_key"] = use_api_key
-            if use_base_url:
-                payload_dict["base_url"] = use_base_url
-            if use_model_id:
-                payload_dict["model_id"] = use_model_id
-
-            # Add LLM advanced parameters if provided
-            if chunk_size is not None:
-                payload_dict["chunk_size"] = chunk_size
-            use_concurrent = concurrent if concurrent is not None else client_config["concurrent"]
-            if use_concurrent is not None:
-                payload_dict["concurrent"] = use_concurrent
-            if temperature is not None:
-                payload_dict["temperature"] = temperature
-            if top_p is not None:
-                payload_dict["top_p"] = top_p
-            if timeout is not None:
-                payload_dict["timeout"] = timeout
-            if thinking is not None:
-                payload_dict["thinking"] = thinking
-            if retry is not None:
-                payload_dict["retry"] = retry
-            if system_proxy_enable is not None:
-                payload_dict["system_proxy_enable"] = system_proxy_enable
-            if custom_prompt:
-                payload_dict["custom_prompt"] = custom_prompt
-            if force_json is not None:
-                payload_dict["force_json"] = force_json
-            if rpm is not None:
-                payload_dict["rpm"] = rpm
-            if tpm is not None:
-                payload_dict["tpm"] = tpm
-            if provider:
-                payload_dict["provider"] = provider
-
-            # Add Markdown workflow parameters if provided
-            use_convert_engine = convert_engine or client_config["convert_engine"]
-            if use_convert_engine:
-                payload_dict["convert_engine"] = use_convert_engine
-            if md2docx_engine:
-                payload_dict["md2docx_engine"] = md2docx_engine
-            use_mineru_token = mineru_token or client_config["mineru_token"]
-            if use_mineru_token:
-                payload_dict["mineru_token"] = use_mineru_token
-            if model_version:
-                payload_dict["model_version"] = model_version
-            if formula_ocr is not None:
-                payload_dict["formula_ocr"] = formula_ocr
-            if code_ocr is not None:
-                payload_dict["code_ocr"] = code_ocr
-            if mineru_language:
-                payload_dict["mineru_language"] = mineru_language
-            if mineru_deploy_base_url:
-                payload_dict["mineru_deploy_base_url"] = mineru_deploy_base_url
-            if mineru_deploy_backend:
-                payload_dict["mineru_deploy_backend"] = mineru_deploy_backend
-            if mineru_deploy_parse_method:
-                payload_dict["mineru_deploy_parse_method"] = mineru_deploy_parse_method
-            if mineru_deploy_table_enable is not None:
-                payload_dict["mineru_deploy_table_enable"] = mineru_deploy_table_enable
-            if mineru_deploy_formula_enable is not None:
-                payload_dict["mineru_deploy_formula_enable"] = mineru_deploy_formula_enable
-            if mineru_deploy_start_page_id is not None:
-                payload_dict["mineru_deploy_start_page_id"] = mineru_deploy_start_page_id
-            if mineru_deploy_end_page_id is not None:
-                payload_dict["mineru_deploy_end_page_id"] = mineru_deploy_end_page_id
-            if mineru_deploy_lang_list:
-                payload_dict["mineru_deploy_lang_list"] = mineru_deploy_lang_list
-            if mineru_deploy_server_url:
-                payload_dict["mineru_deploy_server_url"] = mineru_deploy_server_url
-
-            # Add other workflow parameters if provided
-            if insert_mode:
-                payload_dict["insert_mode"] = insert_mode
-            if separator:
-                payload_dict["separator"] = separator
-            if segment_mode:
-                payload_dict["segment_mode"] = segment_mode
-            if translate_regions:
-                payload_dict["translate_regions"] = translate_regions
-            if json_paths:
-                payload_dict["json_paths"] = json_paths
+            payload_dict = dict(client_config)
+            aliases = {"extra_body_json": "extra_body"}
+            ignored = {"file_path", "glossary_dict_json", "glossary_agent_config_json"}
+            allowed = set(BaseWorkflowParams.model_fields) | set(UniversalParamsMixin.model_fields) | {"workflow_type", "md2docx_engine"}
+            for key, value in request_options.items():
+                target = aliases.get(key, key)
+                if key in ignored or target not in allowed:
+                    continue
+                # "inherit"/"" keep the configured value; JSON null explicitly
+                # disables DOCX export and restores runtime timeout fallbacks.
+                if target in {"md2docx_engine", "read_timeout", "non_stream_timeout"}:
+                    if value == INHERIT or value == "":
+                        continue
+                    payload_dict[target] = value
+                    continue
+                if target == "workflow_type":
+                    payload_dict[target] = value or "auto"
+                    continue
+                if value is None:
+                    continue
+                # Legacy clients send "" for options they do not set; only the
+                # documented text overrides keep an empty value.
+                if normalize_empty_text(target, value) is None:
+                    continue
+                payload_dict[target] = value
+            payload_dict["glossary_dict"] = parsed_glossary_dict
+            payload_dict["glossary_agent_config"] = parsed_glossary_agent
+            payload_dict = {key: value for key, value in payload_dict.items()
+                            if value is not None or key in {"md2docx_engine", "read_timeout", "non_stream_timeout"}}
 
             try:
                 # Validate and create payload - AutoWorkflowParams allows extra fields
@@ -632,6 +704,18 @@ if MCP_AVAILABLE and FastMCP is not None and Context is not None:
             return f"Task Status:\n{_format_json(status_dict)}"
 
         @mcp.tool()
+        async def list_tasks() -> str:
+            """List task IDs retained by the shared HTTP/MCP translation service."""
+            return _format_json({"task_ids": service.list_tasks()})
+
+        @mcp.tool()
+        async def get_task_logs(task_id: str) -> str:
+            """Read the retained log history without consuming another client's logs."""
+            if service.get_task_state(task_id) is None:
+                return _format_json({"task_id": task_id, "status": "not_found"})
+            return _format_json({"task_id": task_id, "logs": service.get_task_logs(task_id)})
+
+        @mcp.tool()
         async def download_file(
                 task_id: str,
                 file_name: str,
@@ -700,7 +784,10 @@ if MCP_AVAILABLE and FastMCP is not None and Context is not None:
                         del service._mcp_output_options[task_id]
 
                     release_result = await service.release_task(task_id)
-                    response += f"\n\nTask {task_id} released automatically. {release_result['message']}"
+                    if release_result["released"]:
+                        response += f"\n\nTask {task_id} released automatically. {release_result['message']}"
+                    else:
+                        response += f"\n\nWarning: {release_result['message']}"
                 except Exception as e:
                     response += f"\n\nWarning: Failed to auto-release task: {e}"
 
@@ -715,7 +802,7 @@ if MCP_AVAILABLE and FastMCP is not None and Context is not None:
             """
             try:
                 result = service.cancel_task(task_id)
-                return f"Task {task_id} cancelled successfully"
+                return f"Task {task_id}: {result['message']}"
             except Exception as e:
                 return f"Error: {e}"
 
@@ -733,6 +820,8 @@ if MCP_AVAILABLE and FastMCP is not None and Context is not None:
 
             try:
                 result = await service.release_task(task_id)
+                if not result["released"]:
+                    return f"Error releasing task {task_id}: {result['message']}"
                 return f"Task {task_id} released successfully. {result['message']}"
             except Exception as e:
                 return f"Error releasing task: {e}"
@@ -802,9 +891,11 @@ if MCP_AVAILABLE and FastMCP is not None and Context is not None:
                 elif ext == ".csv":
                     import csv
                     glossary_dict = {}
-                    content_text = content_bytes.decode("utf-8")
+                    content_text = content_bytes.decode("utf-8-sig")
                     reader = csv.reader(io.StringIO(content_text))
-                    for row in reader:
+                    for index, row in enumerate(reader):
+                        if index == 0 and [cell.strip().lower() for cell in row[:2]] == ["src", "dst"]:
+                            continue
                         if len(row) >= 2:
                             key = row[0].strip()
                             value = row[1].strip()
@@ -898,18 +989,25 @@ if MCP_AVAILABLE and FastMCP is not None and Context is not None:
 
         mcp = create_mcp_server(host=host, port=port, translation_service=service)
 
-        # For SSE transport, mount at /mcp prefix
-        if transport in ("sse", "streamable-http"):
+        # Streamable HTTP has its own MCP endpoint and session lifecycle.
+        if transport == "streamable-http":
+            global_logger.info(
+                "Starting MCP Streamable HTTP server at http://%s:%s/mcp", host, port
+            )
+            mcp.run(transport="streamable-http", host=host, port=port)
+        elif transport == "sse":
             # Create a wrapper app with /mcp prefix
             from starlette.applications import Starlette
 
             wrapper_app = Starlette()
-            sse_app = mcp.sse_app()
+            sse_app = mcp.sse_app(host=host)
             wrapper_app.mount("/mcp", sse_app, name="mcp")
 
             # Run the wrapper app with uvicorn
             import uvicorn
-            print(f"Starting MCP SSE server at http://{host}:{port}/mcp/sse")
+            global_logger.info(
+                "Starting MCP SSE server at http://%s:%s/mcp/sse", host, port
+            )
             uvicorn.run(wrapper_app, host=host, port=port)
         else:
             # Run stdio transport normally

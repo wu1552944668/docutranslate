@@ -1,0 +1,36 @@
+{
+  "name": "docutranslate-frontend",
+  "private": true,
+  "version": "1.0.0",
+  "type": "module",
+  "scripts": {
+    "test": "node --test src/composables/*.test.js",
+    "dev": "vite",
+    "clean:static": "node -e \"require('node:fs').rmSync('../docutranslate/static/assets',{recursive:true,force:true})\"",
+    "build": "npm run clean:static && vite build",
+    "preview": "vite preview"
+  },
+  "browserslist": [
+    "Chrome >= 60",
+    "Safari >= 11",
+    "Firefox >= 60",
+    "Edge >= 79",
+    "iOS >= 11",
+    "Android >= 67"
+  ],
+  "dependencies": {
+    "@heroicons/vue": "^2.2.0",
+    "jschardet": "4.0.0-rc.3",
+    "papaparse": "^5.5.3",
+    "split.js": "^1.6.5",
+    "vue": "^3.4.0"
+  },
+  "devDependencies": {
+    "@vitejs/plugin-legacy": "^5.0.0",
+    "@vitejs/plugin-vue": "^5.0.0",
+    "autoprefixer": "^10.5.0",
+    "postcss": "^8.5.10",
+    "tailwindcss": "^3.4.0",
+    "vite": "^5.0.0"
+  }
+}

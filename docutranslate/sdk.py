@@ -5,42 +5,36 @@
 import asyncio
 import base64
 import os
+from enum import Enum
 from pathlib import Path
 from typing import Optional, Literal, Dict, Any, List, Union
-
-from pydantic import TypeAdapter
 
 from docutranslate.agents.agent import ThinkingMode
 from docutranslate.agents.provider import ProviderType
 
-from docutranslate.core.schemas import TranslatePayload, GlossaryAgentConfigPayload, WorkflowType, InsertMode
+from docutranslate.core.schemas import GlossaryAgentConfigPayload, WorkflowType
 from docutranslate.core.factory import create_workflow_from_payload
+from docutranslate.core.file_types import WORKFLOW_FORMATS, detect_workflow
+from docutranslate.core.params import resolve_payload, normalize_options
 from docutranslate.translator import default_params
-from docutranslate.global_values.conditional_import import DOCLING_EXIST
+from docutranslate.config import TO_LANG
+
+
+class _Unset(Enum):
+    """Distinguish an omitted option from an explicit None (disabled)."""
+
+    TOKEN = "unset"
+
+
+_UNSET = _Unset.TOKEN
 
 # --- 映射配置 ---
 # 格式说明: {workflow_type: {save_type: (method_name, default_suffix)}}
 # 注意: 第一个格式为默认格式
+_FORMAT_SUFFIXES = {"markdown": "md", "markdown_zip": "zip"}
 _WORKFLOW_MAPPINGS = {
-    "markdown_based": {
-        "markdown": ("save_as_markdown", "md"),  # 默认格式: 内嵌 base64 图片
-        "markdown_zip": ("save_as_markdown_zip", "zip"),  # 非内嵌图片，分离存储
-        "html": ("save_as_html", "html"),
-    },
-    "docx": {"docx": ("save_as_docx", "docx")},
-    "xlsx": {"xlsx": ("save_as_xlsx", "xlsx")},
-    "pptx": {"pptx": ("save_as_pptx", "pptx")},
-    "epub": {"epub": ("save_as_epub", "epub")},
-    "txt": {"txt": ("save_as_txt", "txt")},
-    "json": {"json": ("save_as_json", "json")},
-    "srt": {"srt": ("save_as_srt", "srt")},
-    "ass": {"ass": ("save_as_ass", "ass")},
-    "html": {"html": ("save_as_html", "html")},
-}
-
-# 每种工作流支持的输出格式列表
-_WORKFLOW_SUPPORTED_FORMATS = {
-    wf: list(formats.keys()) for wf, formats in _WORKFLOW_MAPPINGS.items()
+    workflow: {fmt: (f"save_as_{fmt}", _FORMAT_SUFFIXES.get(fmt, fmt)) for fmt in formats}
+    for workflow, formats in WORKFLOW_FORMATS.items()
 }
 
 
@@ -54,12 +48,15 @@ class TranslationResult:
         self._workflow_type = workflow_type
         self._original_filename = original_filename
         self._mapping = _WORKFLOW_MAPPINGS.get(workflow_type)
-        self._supported_formats = _WORKFLOW_SUPPORTED_FORMATS.get(workflow_type, [])
+        md2docx_config = getattr(getattr(workflow, "config", None), "md2docx_exporter_config", None)
+        if workflow_type == "markdown_based" and self._mapping and md2docx_config is None:
+            self._mapping = {fmt: method for fmt, method in self._mapping.items() if fmt != "docx"}
+        self._supported_formats = list(self._mapping) if self._mapping else []
 
     @property
     def supported_formats(self) -> List[str]:
         """获取当前工作流支持的输出格式"""
-        return self._supported_formats
+        return list(self._supported_formats)
 
     def save(
             self,
@@ -141,6 +138,14 @@ class TranslationResult:
         raise AttributeError(f"Workflow 缺少方法 {method_name}")
 
     @property
+    def statistics(self) -> Dict[str, Any]:
+        return self._workflow.get_statistics()
+
+    @property
+    def attachments(self):
+        return self._workflow.get_attachment()
+
+    @property
     def workflow(self):
         """获取底层 Workflow 实例以访问高级功能 (如附件)"""
         return self._workflow
@@ -156,13 +161,13 @@ class Client:
             api_key: Optional[str] = None,
             base_url: Optional[str] = None,
             model_id: Optional[str] = None,
-            to_lang: str = "中文",
+            to_lang: str = TO_LANG,
             concurrent: int = default_params["concurrent"],
             timeout: int = default_params["timeout"],
             retry: int = default_params["retry"],
             thinking: ThinkingMode = default_params["thinking"],
             system_proxy_enable: bool = default_params["system_proxy_enable"],
-            convert_engine: Literal["identity", "mineru", "docling", "mineru_deploy"] = "identity",
+            convert_engine: Optional[Literal["identity", "mineru", "mineru_deploy"]] = None,
             mineru_token: str = "",
             extra_body: Optional[str] = None,
             temperature: Optional[float] = None,
@@ -184,7 +189,15 @@ class Client:
             "top_p": top_p,
             **kwargs
         }
-        self.defaults = {k: v for k, v in self.defaults.items() if v is not None}
+        self.defaults = {
+            k: v for k, v in self.defaults.items()
+            if v is not None or k in {"md2docx_engine", "read_timeout", "non_stream_timeout"}
+        }
+
+    @property
+    def capabilities(self) -> Dict[str, Any]:
+        from docutranslate.core.file_types import formats_info
+        return formats_info()
 
     def translate(
             self,
@@ -195,13 +208,20 @@ class Client:
             base_url: Optional[str] = None,
             model_id: Optional[str] = None,
             to_lang: Optional[str] = None,
-            workflow_type: WorkflowType = "auto",
-            skip_translate: bool = False,
+            workflow_type: Optional[WorkflowType] = None,
+            skip_translate: Optional[bool] = None,
             concurrent: Optional[int] = None,
             chunk_size: Optional[int] = None,
             temperature: Optional[float] = None,
             top_p: Optional[float] = None,
             timeout: Optional[int] = None,
+            connect_timeout: Optional[float] = None,
+            read_timeout: Union[float, None, _Unset] = _UNSET,
+            write_timeout: Optional[float] = None,
+            pool_timeout: Optional[float] = None,
+            streaming: Optional[bool] = None,
+            stream_idle_timeout: Optional[float] = None,
+            non_stream_timeout: Union[float, None, _Unset] = _UNSET,
             retry: Optional[int] = None,
             thinking: Optional[ThinkingMode] = None,
             custom_prompt: Optional[str] = None,
@@ -211,34 +231,38 @@ class Client:
             tpm: Optional[int] = None,
             provider: Optional[Union[ProviderType, str]] = None,
             extra_body: Optional[str] = None,
-            insert_mode: Literal["replace", "append", "prepend"] = "replace",
-            separator: str = "\n",
-            segment_mode: Literal["line", "paragraph", "none"] = "line",
+            insert_mode: Optional[Literal["replace", "append", "prepend"]] = None,
+            separator: Optional[str] = None,
+            segment_mode: Optional[Literal["line", "paragraph", "none"]] = None,
             translate_regions: Optional[List[str]] = None,
-            convert_engine: Literal["identity", "mineru", "docling", "mineru_deploy"] = "identity",
-            mineru_token: str = "",
-            md2docx_engine: Literal["python", "pandoc", "auto"] | None = "auto",
-            model_version: Literal["pipeline", "vlm"] = "vlm",
-            formula_ocr: bool = True,
-            code_ocr: bool = True,
-            mineru_language: Literal[
+            convert_engine: Optional[Literal["identity", "mineru", "mineru_deploy"]] = None,
+            mineru_token: Optional[str] = None,
+            md2docx_engine: Union[Literal["python", "pandoc", "auto"], None, _Unset] = _UNSET,
+            model_version: Optional[Literal["pipeline", "vlm", "MinerU-HTML"]] = None,
+            formula_ocr: Optional[bool] = None,
+            mineru_language: Optional[Literal[
                 "ch", "ch_server", "en", "japan", "korean", "chinese_cht",
                 "ta", "te", "ka", "el", "th", "latin", "arabic", "cyrillic",
                 "east_slavic", "devanagari"
-            ] = "ch",
-            mineru_deploy_base_url: str = "http://127.0.0.1:8000",
-            mineru_deploy_backend: Literal["pipeline", "vlm-auto-engine", "vlm-http-client", "hybrid-auto-engine", "hybrid-http-client"] = "hybrid-auto-engine",
-            mineru_deploy_parse_method: Literal["auto", "txt", "ocr"] = "auto",
-            mineru_deploy_formula_enable: bool = True,
-            mineru_deploy_table_enable: bool = True,
-            mineru_deploy_start_page_id: int = 0,
-            mineru_deploy_end_page_id: int = 99999,
+            ]] = None,
+            mineru_deploy_base_url: Optional[str] = None,
+            mineru_deploy_api_key: Optional[str] = None,
+            mineru_deploy_backend: Optional[Literal["flash", "basic", "standard", "advanced", "pipeline", "vlm-engine", "vlm-http-client", "hybrid-engine", "hybrid-http-client", "vlm-auto-engine", "hybrid-auto-engine"]] = None,
+            mineru_deploy_effort: Optional[Literal["medium", "high"]] = None,
+            mineru_deploy_parse_method: Optional[Literal["auto", "txt", "ocr"]] = None,
+            mineru_deploy_formula_enable: Optional[bool] = None,
+            mineru_deploy_table_enable: Optional[bool] = None,
+            mineru_deploy_image_analysis: Optional[bool] = None,
+            mineru_deploy_start_page_id: Optional[int] = None,
+            mineru_deploy_end_page_id: Optional[int] = None,
             mineru_deploy_lang_list: Optional[List[str]] = None,
-            mineru_deploy_server_url: str = "",
+            mineru_deploy_server_url: Optional[str] = None,
             json_paths: Optional[List[str]] = None,
             glossary_generate_enable: Optional[bool] = None,
             glossary_dict: Optional[Dict[str, str]] = None,
             glossary_agent_config: Optional[Union[GlossaryAgentConfigPayload, Dict[str, Any]]] = None,
+            office_password: Optional[str] = None,
+            html_exporter_options: Optional[Dict[str, Any]] = None,
             **kwargs
     ) -> TranslationResult:
         """
@@ -267,8 +291,8 @@ class Client:
             to_lang: Optional[str] = None,
 
             # --- 流程控制 ---
-            workflow_type: WorkflowType = "auto",
-            skip_translate: bool = False,
+            workflow_type: Optional[WorkflowType] = None,
+            skip_translate: Optional[bool] = None,
 
             # --- LLM 参数 ---
             concurrent: Optional[int] = None,
@@ -276,6 +300,13 @@ class Client:
             temperature: Optional[float] = None,
             top_p: Optional[float] = None,
             timeout: Optional[int] = None,
+            connect_timeout: Optional[float] = None,
+            read_timeout: Union[float, None, _Unset] = _UNSET,
+            write_timeout: Optional[float] = None,
+            pool_timeout: Optional[float] = None,
+            streaming: Optional[bool] = None,
+            stream_idle_timeout: Optional[float] = None,
+            non_stream_timeout: Union[float, None, _Unset] = _UNSET,
             retry: Optional[int] = None,
             thinking: Optional[ThinkingMode] = None,
             custom_prompt: Optional[str] = None,
@@ -287,40 +318,46 @@ class Client:
             extra_body: Optional[str] = None,
 
             # --- 格式参数 (Docx/Excel/Txt) ---
-            insert_mode: Literal["replace", "append", "prepend"] = "replace",
-            separator: str = "\n",
-            segment_mode: Literal["line", "paragraph", "none"] = "line",
+            insert_mode: Optional[Literal["replace", "append", "prepend"]] = None,
+            separator: Optional[str] = None,
+            segment_mode: Optional[Literal["line", "paragraph", "none"]] = None,
             translate_regions: Optional[List[str]] = None,
 
             # --- 解析引擎 (PDF/OCR) ---
-            convert_engine: Literal["identity", "mineru", "docling", "mineru_deploy"] = "identity",
-            mineru_token: str = "",
-            md2docx_engine: Literal["python", "pandoc", "auto"] | None = "auto",
-            model_version: Literal["pipeline", "vlm"] = "vlm",
-            formula_ocr: bool = True,
-            code_ocr: bool = True,
-            mineru_language: Literal[
+            convert_engine: Optional[Literal["identity", "mineru", "mineru_deploy"]] = None,
+            mineru_token: Optional[str] = None,
+            md2docx_engine: Union[Literal["python", "pandoc", "auto"], None, _Unset] = _UNSET,
+            model_version: Optional[Literal["pipeline", "vlm", "MinerU-HTML"]] = None,
+            formula_ocr: Optional[bool] = None,
+            mineru_language: Optional[Literal[
                 "ch", "ch_server", "en", "japan", "korean", "chinese_cht",
                 "ta", "te", "ka", "el", "th", "latin", "arabic", "cyrillic",
                 "east_slavic", "devanagari"
-            ] = "ch",
+            ]] = None,
 
             # --- Mineru 本地部署参数 ---
-            mineru_deploy_base_url: str = "http://127.0.0.1:8000",
-            mineru_deploy_backend: Literal["pipeline", "vlm-auto-engine", "vlm-http-client", "hybrid-auto-engine", "hybrid-http-client"] = "hybrid-auto-engine",
-            mineru_deploy_parse_method: Literal["auto", "txt", "ocr"] = "auto",
-            mineru_deploy_formula_enable: bool = True,
-            mineru_deploy_table_enable: bool = True,
-            mineru_deploy_start_page_id: int = 0,
-            mineru_deploy_end_page_id: int = 99999,
+            mineru_deploy_base_url: Optional[str] = None,
+            mineru_deploy_api_key: Optional[str] = None,
+            mineru_deploy_backend: Optional[Literal["flash", "basic", "standard", "advanced", "pipeline", "vlm-engine", "vlm-http-client", "hybrid-engine", "hybrid-http-client", "vlm-auto-engine", "hybrid-auto-engine"]] = None,
+            mineru_deploy_effort: Optional[Literal["medium", "high"]] = None,
+            mineru_deploy_parse_method: Optional[Literal["auto", "txt", "ocr"]] = None,
+            mineru_deploy_formula_enable: Optional[bool] = None,
+            mineru_deploy_table_enable: Optional[bool] = None,
+            mineru_deploy_image_analysis: Optional[bool] = None,
+            mineru_deploy_start_page_id: Optional[int] = None,
+            mineru_deploy_end_page_id: Optional[int] = None,
             mineru_deploy_lang_list: Optional[List[str]] = None,
-            mineru_deploy_server_url: str = "",
+            mineru_deploy_server_url: Optional[str] = None,
 
             # --- JSON / 术语表 ---
             json_paths: Optional[List[str]] = None,
             glossary_generate_enable: Optional[bool] = None,
             glossary_dict: Optional[Dict[str, str]] = None,
             glossary_agent_config: Optional[Union[GlossaryAgentConfigPayload, Dict[str, Any]]] = None,
+
+            # --- Docx/Xlsx 密码 ---
+            office_password: Optional[str] = None,
+            html_exporter_options: Optional[Dict[str, Any]] = None,
 
             **kwargs
     ) -> TranslationResult:
@@ -334,18 +371,26 @@ class Client:
         :param json_paths: [Json专用] JsonPath 列表 (如 '$.data.*')。
         :param translate_regions: [Excel专用] 翻译区域 (如 'Sheet1!A1:B10')。
         :param insert_mode: [Docx/Xlsx/Txt] 译文插入模式 (replace, append, prepend)。
-        :param convert_engine: [PDF/OCR] 解析引擎 (mineru, docling)。
+        :param convert_engine: [PDF/OCR] 解析引擎 (identity, mineru, mineru_deploy)。
         :param mineru_token: [Mineru Cloud] API Token。
+        :param md2docx_engine: Markdown 转 DOCX 引擎；省略时继承默认配置，显式传 None 禁用 DOCX 导出。
         :param mineru_deploy_base_url: [Mineru Local] 本地服务地址。
+        :param mineru_deploy_api_key: [Mineru Local] 可选的服务鉴权密钥，空值回退到环境变量。
+        :param mineru_deploy_effort: [Mineru Local] Hybrid 解析强度 (medium, high)。
+        :param mineru_deploy_image_analysis: [Mineru Local] 是否启用图片/图表分析。
+        :param office_password: [Docx/Xlsx专用] 用于解密加密文件的密码。
         """
 
         # 1. 获取所有参数
         current_args = locals()
         call_params = {
             k: v for k, v in current_args.items()
-            if k not in ['self', 'file_path', 'kwargs'] and v is not None
+            if k not in ['self', 'file_path', 'kwargs']
+            and v is not _UNSET
+            and (v is not None or k in {"md2docx_engine", "read_timeout", "non_stream_timeout"})
         }
-        call_params.update({k: v for k, v in kwargs.items() if v is not None})
+        call_params.update({k: v for k, v in kwargs.items()
+                            if v is not None or k in {"read_timeout", "non_stream_timeout"}})
 
         # 2. 参数层级合并
         final_params = {**default_params, **self.defaults, **call_params}
@@ -355,18 +400,11 @@ class Client:
         if not path_obj.exists():
             raise FileNotFoundError(f"文件不存在: {file_path}")
 
-        # 4. 自动检测 Workflow 类型
-        if final_params.get("workflow_type", "auto") == "auto":
-            final_params["workflow_type"] = self._detect_workflow(path_obj)
-
-        # 5. 智能补全
-        self._patch_defaults(final_params, path_obj)
-
-        # 6. Pydantic 校验
         try:
-            payload = TypeAdapter(TranslatePayload).validate_python(final_params)
-        except Exception as e:
-            raise ValueError(f"参数配置校验失败: {e}")
+            payload = resolve_payload(final_params, path_obj.name)
+        except ValueError as e:
+            raise ValueError(f"参数配置校验失败: {e}") from e
+        final_params["workflow_type"] = payload.workflow_type
 
         # 7. 创建 Workflow
         workflow = create_workflow_from_payload(payload)
@@ -374,30 +412,14 @@ class Client:
         # 8. 执行逻辑
         workflow.read_path(str(path_obj))
 
-        # 仅当 skip_translate 为 False 时才执行翻译
-        if not payload.skip_translate:
-            await workflow.translate_async()
+        # Workflows still need to parse and populate document_translated when
+        # translation is skipped; their translator config suppresses LLM calls.
+        await workflow.translate_async()
 
         return TranslationResult(workflow, final_params["workflow_type"], path_obj.name)
 
     def _detect_workflow(self, path: Path) -> str:
-        ext = path.suffix.lower().lstrip(".")
-        if ext in ["md", "pdf", "png", "jpg"]: return "markdown_based"
-        if ext in ["xlsx", "csv", "xls"]: return "xlsx"
-        if ext in ["docx", "doc"]: return "docx"
-        if ext in ["html", "htm"]: return "html"
-        if ext in ["pptx", "ppt"]: return "pptx"
-        if ext in ["txt", "json", "srt", "epub", "ass"]: return ext
-        return "txt"
+        return detect_workflow(str(path))
 
     def _patch_defaults(self, params: Dict[str, Any], path: Path):
-        wf = params.get("workflow_type")
-        if wf == "json" and not params.get("json_paths"):
-            params["json_paths"] = ["$..*"]
-        if wf == "markdown_based" and "convert_engine" not in params:
-            ext = path.suffix.lower()
-            if ext == ".pdf":
-                params["convert_engine"] = "mineru" if not DOCLING_EXIST else "docling"
-            else:
-                params["convert_engine"] = "identity"
-
+        params.update(normalize_options(params, str(path)))
