@@ -6,7 +6,6 @@ import codecs
 import hashlib
 import json
 import logging
-import os
 import re  # 新增：用于正则估算
 import time
 from collections import deque
@@ -21,15 +20,17 @@ from urllib.parse import urlparse
 import httpx
 
 from docutranslate.agents.checkpoint import (
-    append_checkpoint_record,
     compute_prompt_hash,
+    compute_scope_hash,
     compute_task_hash,
-    get_checkpoint_dir,
-    get_checkpoint_path,
+    delete_task_checkpoints,
+    get_checkpoint_db_path,
     is_checkpoint_enabled,
-    load_checkpoint,
+    is_cleanup_on_success_enabled,
+    load_cached_chunks,
+    make_cache_key,
     prune_old_checkpoints,
-    remove_checkpoint,
+    save_cached_chunk,
 )
 from docutranslate.agents.provider import ProviderType, get_provider_by_domain
 from docutranslate.agents.provider.token_counting import (
@@ -1349,32 +1350,44 @@ class Agent:
         )
         total = len(prompts)
         checkpoint_enabled = is_checkpoint_enabled() and total > 0
-        checkpoint_file: str | None = None
-        expected_hashes: dict[int, str] = {}
+        checkpoint_db_path: str | None = None
+        scope_hash = ""
+        task_hash = ""
+        prompt_hashes: dict[int, str] = {}
+        index_to_cache_key: dict[int, str] = {}
         cached_results: dict[int, Any] = {}
         if checkpoint_enabled:
-            out_dir = get_checkpoint_dir()
-            prune_old_checkpoints(out_dir, self.logger)
-            task_hash = compute_task_hash(
-                model_id=self.model_id,
-                system_prompt=system_prompt,
-                force_json=force_json,
-                prompts=prompts,
+            effective_system_prompt = (
+                self.system_prompt if system_prompt is None else system_prompt
             )
-            checkpoint_file = get_checkpoint_path(out_dir, task_hash)
-            expected_hashes = {
+            glossary_dict = getattr(self, "glossary_dict", None)
+            checkpoint_db_path = get_checkpoint_db_path()
+            prune_old_checkpoints(checkpoint_db_path, self.logger)
+            scope_hash = compute_scope_hash(
+                agent_class=type(self).__name__,
+                model_id=self.model_id,
+                system_prompt=effective_system_prompt,
+                glossary_dict=glossary_dict,
+                force_json=force_json,
+            )
+            task_hash = compute_task_hash(scope_hash=scope_hash, prompts=prompts)
+            prompt_hashes = {
                 idx: compute_prompt_hash(p_text)
                 for idx, p_text in enumerate(prompts, start=1)
             }
-            cached_results = load_checkpoint(
-                checkpoint_file=checkpoint_file,
-                expected_hashes=expected_hashes,
+            index_to_cache_key = {
+                idx: make_cache_key(scope_hash, p_hash)
+                for idx, p_hash in prompt_hashes.items()
+            }
+            cached_results = load_cached_chunks(
+                db_path=checkpoint_db_path,
+                index_to_cache_key=index_to_cache_key,
                 logger=self.logger,
             )
             if cached_results:
                 self.logger.info(
-                    f"已恢复 {len(cached_results)} 条历史记录，跳过缓存后预计需发送 "
-                    f"{total - len(cached_results)}/{total} 个新请求"
+                    f"已从 SQLite 断点缓存恢复 {len(cached_results)}/{total} 个分片，"
+                    f"预计需发送 {total - len(cached_results)} 个新请求"
                 )
 
         rpm_info = f", RPM:{self.rate_limiter.rpm}" if self.rate_limiter.rpm else ""
@@ -1492,18 +1505,20 @@ class Agent:
                             # 流式请求没有墙钟总时限，只由滑动空闲窗口判定。
                             result = await perform_send()
 
-                    if checkpoint_enabled and checkpoint_file is not None:
+                    if checkpoint_enabled and checkpoint_db_path is not None:
                         if trace.failed:
                             batch_had_checkpoint_failures = True
-                        async with checkpoint_lock:
-                            append_checkpoint_record(
-                                checkpoint_file=checkpoint_file,
-                                prompt_index=prompt_index,
-                                prompt_hash=expected_hashes[prompt_index],
-                                status="failed" if trace.failed else "success",
-                                result=result,
-                                logger=self.logger,
-                            )
+                        else:
+                            async with checkpoint_lock:
+                                save_cached_chunk(
+                                    db_path=checkpoint_db_path,
+                                    cache_key=index_to_cache_key[prompt_index],
+                                    scope_hash=scope_hash,
+                                    task_hash=task_hash,
+                                    prompt_hash=prompt_hashes[prompt_index],
+                                    result=result,
+                                    logger=self.logger,
+                                )
 
                     count += 1
                     completed_at = time.monotonic()
@@ -1593,13 +1608,14 @@ class Agent:
                 f"total={token_stats['total_tokens']}"
             )
 
-            if checkpoint_enabled and checkpoint_file is not None:
+            if checkpoint_enabled and checkpoint_db_path is not None:
                 if self.unresolved_error_count == 0 and not batch_had_checkpoint_failures:
-                    remove_checkpoint(checkpoint_file, self.logger)
+                    if is_cleanup_on_success_enabled():
+                        delete_task_checkpoints(checkpoint_db_path, task_hash, self.logger)
                 else:
                     self.logger.warning(
                         f"存在未完全成功的分片（unresolved_errors={self.unresolved_error_count}），"
-                        f"已保留断点文件 {os.path.basename(checkpoint_file)} 供下次续传。"
+                        f"已完成分片已安全保存在 SQLite 断点缓存中，重新提交即可续传。"
                     )
 
             return results

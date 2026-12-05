@@ -1,30 +1,30 @@
-🚀 DocuTranslate 断点续传加强版（基于上游 v1.7.11+）
+🚀 DocuTranslate 断点续传加强版（SQLite WAL 分片级缓存 · 基于上游 v1.7.11+）
 
-本版本已同步至上游 `xunbu/docutranslate` 最新主干（v1.7.11+，包含 LLM 流式传输、MinerU 3.x/4.x、DeepSeek V4、翻译统计、EPUB/DOCX/MD/SRT 排版与重试大修、多阶段精简镜像与健康检查），并在其上重构了**零侵入、跨重启、无感恢复**的本地断点续传机制。
+本版本同步至上游 `xunbu/docutranslate` 最新主干（v1.7.11+，包含 LLM 流式传输、MinerU 3.x/4.x、DeepSeek V4、翻译统计、EPUB/DOCX/MD/SRT 排版与重试大修、多阶段精简镜像与健康检查），并针对 NAS / Docker 自托管场景内置**零外部依赖的 SQLite (WAL) 分片级内容寻址断点续传**。
 
-✨ 核心特性（已针对旧版 1.7.2 改版全面优化）
+✨ 核心特性
 
-🔄 跨会话与跨重启恢复
-网页关闭、Docker 容器重启甚至服务器断电后，只要挂载的 `/app/output` 目录还在，重新上传文件即可秒接进度，并且同时覆盖异步 WebUI 与同步 SDK 批量调用。
-
-🔒 多维内容指纹隔离 (Model + System Prompt + Prompts Hash)
-基于 `model_id + system_prompt（含目标语言、提示词、术语表规则）+ force_json + 全部原文分片` 生成 SHA-256 任务指纹，并按 `(分片序号, 原文哈希)` 做 O(1) 精确匹配：
-- 换模型、换目标语言或修改提示词重跑时，绝不会串用旧缓存；
-- 文档内存在重复段落时也能准确恢复；
-- 命中缓存时同步触发前端进度条回调。
+🔄 分片级内容寻址与跨修订版复用
+- 使用 Python 内置 `sqlite3`（WAL 模式，落盘至 `/app/output/checkpoints.db`），天然防断电损坏、支持高并发读写。
+- 以 `(Agent 类型 + 模型 + 实际系统提示词/目标语言 + 术语表 + JSON模式 + 单分片原文哈希)` 作为唯一键：
+  - 断网、限流（429）、超时、网页关闭或容器重启后，重传即秒接进度；
+  - 即使你**修改了原文档里的几个段落**再重传，未改动的分片依然 100% 命中缓存；
+  - 换模型、换目标语言、改自定义提示词或改术语表时自动隔离，绝不串用旧译文；
+  - 同时覆盖异步 WebUI、同步 SDK 以及自动术语表提取阶段，命中缓存时前端进度条同步推进。
 
 🛡️ 严格拒绝残缺脏数据
-无论超时、触发错误熔断、还是重试耗尽后退回 `best_partial_result` / 续写不完整，都会被精确标记为失败，绝不以 `success` 写入 `.jsonl` 断点文件，下次重跑自动补翻。
+无论超时、触发错误熔断、还是重试耗尽后退回 `best_partial_result` / 续写不完整，都会被精确标记为失败，绝不写入缓存表，下次重跑自动补翻。
 
-🗑️ 阅后即焚 & 自动容量清理
-- 任务 100% 全部成功完成后，自动销毁该任务专属 `.jsonl` 文件；
-- 每次任务启动前自动检查断点目录容量，超过阈值（默认 1024MB / 7 天）自动清理最旧缓存，无需后台死循环脚本，保证容器内 `docutranslate` 作为 PID 1 正常响应 `SIGTERM`。
+🗑️ 自动 TTL + LRU 容量管理
+- 默认保留短期分片缓存（7 天 / 1024 MB 上限，自动按过期时间和最久未使用淘汰），既能保证自动术语表 + 正文翻译两阶段稳定衔接，又不会无限占盘；
+- 如需严格“任务 100% 成功后立刻销毁该任务缓存”，设置环境变量 `DOCUTRANSLATE_CHECKPOINT_CLEANUP_ON_SUCCESS=true` 即可。
 
 ⚙️ 可选环境变量
-- `DOCUTRANSLATE_CHECKPOINT_ENABLE`：是否启用断点续传（默认 `true`，设为 `false` 可关闭）
-- `DOCUTRANSLATE_OUTPUT_DIR`：断点文件目录（容器内默认 `/app/output`）
-- `DOCUTRANSLATE_CHECKPOINT_MAX_MB`：断点目录最大容量 MB（默认 `1024`）
-- `DOCUTRANSLATE_CHECKPOINT_MAX_AGE_DAYS`：超限时优先清理的天数阈值（默认 `7`）
+- `DOCUTRANSLATE_CHECKPOINT_ENABLE`：是否启用断点续传（默认 `true`）
+- `DOCUTRANSLATE_OUTPUT_DIR`：SQLite 缓存目录（容器内默认 `/app/output`）
+- `DOCUTRANSLATE_CHECKPOINT_MAX_MB`：缓存最大容量 MB（默认 `1024`）
+- `DOCUTRANSLATE_CHECKPOINT_MAX_AGE_DAYS`：缓存保留天数（默认 `7`）
+- `DOCUTRANSLATE_CHECKPOINT_CLEANUP_ON_SUCCESS`：100% 成功后是否立即删除该批次记录（默认 `false`）
 
 ### 🛠️ Docker 部署示例
 
@@ -32,17 +32,17 @@
 git clone https://github.com/wu1552944668/docutranslate.git
 cd docutranslate
 
-# 构建（默认使用清华 PyPI 镜像，可用 --build-arg UV_INDEX_URL=... 覆盖）
+# 构建镜像
 docker build -t my-docutranslate:latest .
 
-# 启动（如宿主机 8010 被占用，可映射为 7870:8010）
+# 启动容器（持久化挂载 /app/output）
 mkdir -p ./output
 chmod 777 ./output
 
 docker run -d \
   --name my-docutranslate \
-  --restart unless-stopped \
-  -p 7870:8010 \
+  --restart always \
+  -p 32223:8010 \
   -v "$(pwd)/output:/app/output" \
   my-docutranslate:latest
 ```
