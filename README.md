@@ -2,7 +2,7 @@
 <img src="./DocuTranslate.png" alt="Project Logo" style="width: 150px">
 </p>
 
-<h1 align="center">DocuTranslate</h1>
+<h1 align="center">DocuTranslate（本地 SQLite 断点续传增强 Fork）</h1>
 
 <p align="center">
   <a href="https://github.com/xunbu/docutranslate/stargazers"><img src="https://img.shields.io/github/stars/xunbu/docutranslate?style=flat-square&logo=github&color=blue" alt="GitHub stars"></a>
@@ -13,8 +13,65 @@
 </p>
 
 <p align="center">
-  <a href="/README_ZH.md"><strong>简体中文</strong></a> / <a href="/README.md"><strong>English</strong></a> / <a href="/README_JP.md"><strong>日本語</strong></a> / <a href="/README_VI.md"><strong>Tiếng Việt</strong></a>
+  <a href="/README_ZH.md"><strong>简体中文（原版）</strong></a> / <a href="/README.md"><strong>English / Fork 说明</strong></a> / <a href="/README_JP.md"><strong>日本語</strong></a> / <a href="/README_VI.md"><strong>Tiếng Việt</strong></a>
 </p>
+
+## 本 Fork 增强说明（基于上游 `xunbu/docutranslate` v1.7.11+）
+
+上游原版坚持“无本地持久化存储”，因此无法跨重启/跨会话断点续传；本 Fork（`wu1552944668/docutranslate`）面向 **NAS / Docker 自托管** 场景，在不破坏原版功能的前提下，通过最小侵入方式新增了**本地 SQLite (WAL) 分片级内容寻址断点续传**。
+
+### 核心特性
+
+- **SQLite WAL 分片级内容寻址**：仅使用 Python 标准库 `sqlite3`（零外部依赖），持久化至 `/app/output/checkpoints.db`，天然防断电损坏、支持高并发读写。
+- **多维指纹隔离**：以 `(Agent 类型 + 模型 + 实际系统提示词/目标语言 + 规范化术语表 + JSON模式 + 单分片原文哈希)` 作为唯一键：
+  - 断网、限流（429）、超时、网页关闭或容器重启后，重传即秒接进度；
+  - 修改原文档局部段落后重传，未改动的分片依然 100% 命中缓存；
+  - 换模型、换目标语言、改自定义提示词或改术语表时自动隔离，绝不串用旧译文；
+  - 同时覆盖异步 WebUI、同步 SDK 与自动术语表提取，命中缓存时前端进度条同步推进。
+- **严格拒绝残缺脏数据**：任何超时、熔断、重试耗尽（含 `best_partial_result` 或续写不完整）的分片均精确标记为失败，绝不写入缓存表，下次重跑自动补翻。
+- **自动 TTL + LRU 容量管理**：默认保留短期分片缓存（7 天 / 1024 MB 上限，自动按过期时间和最久未使用淘汰），既保证自动术语表与正文翻译两阶段稳定衔接，又避免无限占盘；也可通过环境变量切换为成功后立即清理。
+
+### 断点续传环境变量
+
+| 环境变量 | 默认值 | 说明 |
+|---|---|---|
+| `DOCUTRANSLATE_CHECKPOINT_ENABLE` | `true` | 是否启用断点续传（设为 `false` 可关闭） |
+| `DOCUTRANSLATE_OUTPUT_DIR` | `/app/output` | SQLite 断点缓存目录（容器内默认 `/app/output`） |
+| `DOCUTRANSLATE_CHECKPOINT_MAX_MB` | `1024` | 缓存最大容量（MB），超限时按 `last_used_at` LRU 淘汰 |
+| `DOCUTRANSLATE_CHECKPOINT_MAX_AGE_DAYS` | `7` | 缓存保留天数，超期自动 TTL 清理 |
+| `DOCUTRANSLATE_CHECKPOINT_CLEANUP_ON_SUCCESS` | `false` | 设为 `true` 时，任务 100% 成功后立即删除该批次缓存记录 |
+
+### Docker 快速部署（本 Fork）
+
+```bash
+git clone https://github.com/wu1552944668/docutranslate.git
+cd docutranslate
+
+# 构建镜像（ARM64 若清华源缺少特定 uv wheel，可追加 --build-arg UV_INDEX_URL=https://pypi.org/simple）
+docker build -t my-docutranslate:latest .
+
+# 启动容器（持久化挂载 /app/output，端口按需映射）
+mkdir -p ./output && chmod 777 ./output
+docker run -d \
+  --name my-docutranslate \
+  --restart always \
+  -p 32223:8010 \
+  -v "$(pwd)/output:/app/output" \
+  my-docutranslate:latest
+```
+
+### 维护与上游同步约定
+
+- **最小侵入边界**：本 Fork 改动严格收敛在 `docutranslate/agents/checkpoint.py`、`docutranslate/agents/agent.py`、`Dockerfile`、`tests/test_checkpoint.py` 及说明文档，不改动业务工作流（`workflow/`、`translator/`、`converter/`、`app.py`），以便无痛同步上游更新。
+- **同步上游与回归测试**：
+  ```bash
+  git fetch upstream && git merge upstream/main
+  uv run pytest --no-cov tests/test_checkpoint.py tests/test_agents -q
+  ```
+
+---
+
+## Original Upstream README
 
 <p align="center">
   A lightweight local file translation tool based on Large Language Models.
